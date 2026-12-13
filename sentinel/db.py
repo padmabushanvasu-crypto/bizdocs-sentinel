@@ -1,0 +1,170 @@
+"""SQLite storage. One file, WAL mode, survives restarts.
+
+Exactly-once processing: an update's effects and the new polling offset are
+committed in the same transaction, so a crash either replays the whole update
+or none of it, and `updates_seen` blocks any duplicate.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS updates_seen (
+    update_id   INTEGER PRIMARY KEY,
+    processed_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id             INTEGER NOT NULL,
+    message_id          INTEGER NOT NULL,
+    user_id             INTEGER,
+    username            TEXT,
+    full_name           TEXT,
+    sent_at             INTEGER NOT NULL,
+    edit_date           INTEGER NOT NULL DEFAULT 0,
+    text                TEXT,
+    caption             TEXT,
+    reply_to_message_id INTEGER,
+    media_kind          TEXT,
+    file_id             TEXT,
+    file_unique_id      TEXT,
+    media_group_id      TEXT,
+    raw_json            TEXT NOT NULL,
+    received_at         REAL NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'new',
+    UNIQUE (chat_id, message_id, edit_date)
+);
+CREATE INDEX IF NOT EXISTS ix_messages_status ON messages(status);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        REAL NOT NULL,
+    event     TEXT NOT NULL,
+    actor_id  INTEGER,
+    chat_id   INTEGER,
+    detail    TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_audit_event ON audit_log(event);
+
+-- Outgoing Telegram actions. Written in the same transaction as the update
+-- that caused them, sent afterwards, retried through internet outages.
+CREATE TABLE IF NOT EXISTS outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    action      TEXT NOT NULL,          -- send | send_pin | leave
+    params      TEXT NOT NULL,          -- JSON
+    created_at  REAL NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT,
+    done_at     REAL,
+    gave_up     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_outbox_pending ON outbox(done_at, gave_up);
+"""
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self.conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.conn
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self.conn.execute("COMMIT")
+
+    # ---- settings -------------------------------------------------------
+    def get(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def get_int(self, key: str, default: int | None = None) -> int | None:
+        v = self.get(key)
+        return int(v) if v is not None else default
+
+    def set(self, key: str, value: Any, conn: sqlite3.Connection | None = None) -> None:
+        (conn or self.conn).execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+
+    # ---- dedupe ---------------------------------------------------------
+    def seen(self, update_id: int) -> bool:
+        return (
+            self.conn.execute("SELECT 1 FROM updates_seen WHERE update_id=?", (update_id,)).fetchone()
+            is not None
+        )
+
+    def mark_seen(self, conn: sqlite3.Connection, update_id: int) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO updates_seen(update_id, processed_at) VALUES(?,?)",
+            (update_id, time.time()),
+        )
+
+    # ---- audit ----------------------------------------------------------
+    def audit(self, event: str, actor_id: int | None = None, chat_id: int | None = None,
+              detail: Any = None, conn: sqlite3.Connection | None = None) -> None:
+        if detail is not None and not isinstance(detail, str):
+            detail = json.dumps(detail, ensure_ascii=False)
+        (conn or self.conn).execute(
+            "INSERT INTO audit_log(ts,event,actor_id,chat_id,detail) VALUES(?,?,?,?,?)",
+            (time.time(), event, actor_id, chat_id, detail),
+        )
+
+    # ---- messages -------------------------------------------------------
+    def save_message(self, conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+        cols = ",".join(row)
+        qs = ",".join("?" for _ in row)
+        cur = conn.execute(f"INSERT OR IGNORE INTO messages({cols}) VALUES({qs})", tuple(row.values()))
+        return cur.rowcount == 1
+
+    # ---- outbox ---------------------------------------------------------
+    def enqueue(self, conn: sqlite3.Connection, action: str, **params: Any) -> None:
+        conn.execute(
+            "INSERT INTO outbox(action,params,created_at) VALUES(?,?,?)",
+            (action, json.dumps(params, ensure_ascii=False), time.time()),
+        )
+
+    def pending_outbox(self, limit: int = 20) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM outbox WHERE done_at IS NULL AND gave_up=0 ORDER BY id LIMIT ?", (limit,)
+        ).fetchall()
+
+    def outbox_result(self, oid: int, ok: bool, error: str | None = None, give_up: bool = False) -> None:
+        if ok:
+            self.conn.execute("UPDATE outbox SET done_at=?, attempts=attempts+1 WHERE id=?",
+                              (time.time(), oid))
+        else:
+            self.conn.execute(
+                "UPDATE outbox SET attempts=attempts+1, last_error=?, gave_up=? WHERE id=?",
+                (error, 1 if give_up else 0, oid),
+            )
+
+    def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
+        assert table in {"messages", "audit_log", "updates_seen", "outbox"}
+        return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

@@ -1,0 +1,390 @@
+"""BizDocs Sentinel — Phase 1: Telegram connectivity.
+
+Responsibilities in this phase:
+  * long-poll Telegram, resume from the last committed offset after restarts
+  * lock the administrator to the Telegram account that proves the claim code
+  * bind exactly one support group (admin sends /bind inside it)
+  * store every group message (text, captions, media references) for later phases
+  * ignore every other chat; leave groups that are not the bound group
+  * never execute anything sent through Telegram; commands are a fixed allow-list
+  * survive internet outages (backoff + durable outbox for replies)
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import sqlite3
+import time
+from typing import Any, Callable
+
+from .config import VERSION, Config, redact
+from .db import Store
+from .telegram_api import NetworkError, TelegramAPI, TelegramError
+
+log = logging.getLogger("sentinel")
+
+MAX_CLAIM_FAILURES = 5
+OUTBOX_MAX_ATTEMPTS = 8
+
+AI_NOTICE = (
+    "🤖 BizDocs Sentinel is now active in this group.\n\n"
+    "Messages, screenshots, voice notes and documents posted here are processed by AI "
+    "to investigate and fix BizDocs issues. Please do not share passwords, bank details "
+    "or personal information here.\n\n"
+    "இந்தக் குழுவில் பகிரப்படும் செய்திகள், படங்கள், குரல் பதிவுகள் மற்றும் ஆவணங்கள் "
+    "BizDocs பிரச்சனைகளைத் தீர்க்க AI மூலம் செயலாக்கப்படுகின்றன. "
+    "கடவுச்சொற்கள் அல்லது தனிப்பட்ட விவரங்களை இங்கே பகிர வேண்டாம்."
+)
+
+ADMIN_HELP = (
+    "Admin commands:\n"
+    "/status – health and counters\n"
+    "/pause – stop processing (messages are still saved)\n"
+    "/resume – resume processing\n"
+    "/bind – (inside the support group) authorise that group"
+)
+
+MEDIA_KINDS = ("photo", "voice", "audio", "video", "video_note", "document", "sticker", "animation")
+
+
+def _full_name(user: dict | None) -> str | None:
+    if not user:
+        return None
+    return " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p) or None
+
+
+def _command(msg: dict, bot_username: str | None) -> tuple[str | None, str]:
+    """Return (command, args) if the message is a bot command addressed to us."""
+    text = (msg.get("text") or "").strip()
+    if not text.startswith("/"):
+        return None, ""
+    head, _, args = text.partition(" ")
+    cmd, _, target = head[1:].partition("@")
+    if target and bot_username and target.lower() != bot_username.lower():
+        return None, ""  # command for a different bot
+    return cmd.lower(), args.strip()
+
+
+class Sentinel:
+    def __init__(self, cfg: Config, store: Store, api: TelegramAPI,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time):
+        self.cfg = cfg
+        self.store = store
+        self.api = api
+        self.sleep = sleep
+        self.clock = clock
+        self.bot_id: int | None = None
+        self.bot_username: str | None = None
+        self.started_at = clock()
+        self._offline_since: float | None = None
+
+    # ------------------------------------------------------------------ state
+    @property
+    def admin_id(self) -> int | None:
+        return self.store.get_int("admin_user_id")
+
+    @property
+    def group_id(self) -> int | None:
+        return self.store.get_int("group_chat_id")
+
+    @property
+    def paused(self) -> bool:
+        return self.store.get("paused", "0") == "1"
+
+    # ------------------------------------------------------------------ startup
+    def connect(self) -> None:
+        me = self.api.get_me()
+        self.bot_id = me["id"]
+        self.bot_username = me.get("username")
+        log.info("Connected to Telegram as @%s (id %s)", self.bot_username, self.bot_id)
+        self.store.audit("startup", detail={"version": VERSION, "bot": self.bot_username})
+
+    # ------------------------------------------------------------------ polling
+    def poll_once(self) -> int:
+        """One getUpdates round. Returns number of updates processed."""
+        offset = self.store.get_int("tg_offset")
+        updates = self.api.get_updates(offset, self.cfg.poll_timeout)
+        for upd in updates:
+            self.process_update(upd)
+        return len(updates)
+
+    def process_update(self, upd: dict) -> None:
+        uid = upd["update_id"]
+        if self.store.seen(uid):
+            with self.store.tx() as conn:
+                self.store.set("tg_offset", uid + 1, conn)
+            return
+        with self.store.tx() as conn:
+            try:
+                self._dispatch(conn, upd)
+            except Exception as e:  # a bad update must never wedge the queue
+                log.exception("update %s failed", uid)
+                self.store.audit("update_error", detail={"update_id": uid,
+                                 "error": redact(repr(e), self.cfg.bot_token)}, conn=conn)
+            self.store.mark_seen(conn, uid)
+            self.store.set("tg_offset", uid + 1, conn)
+
+    def _dispatch(self, conn: sqlite3.Connection, upd: dict) -> None:
+        if "my_chat_member" in upd:
+            self._on_membership(conn, upd["my_chat_member"])
+        elif "message" in upd:
+            self._on_message(conn, upd["message"], edited=False)
+        elif "edited_message" in upd:
+            self._on_message(conn, upd["edited_message"], edited=True)
+        # callback_query handled from Phase 7 (approval buttons)
+
+    # ------------------------------------------------------------------ handlers
+    def _on_membership(self, conn: sqlite3.Connection, m: dict) -> None:
+        chat = m["chat"]
+        status = m.get("new_chat_member", {}).get("status")
+        actor = m.get("from", {}).get("id")
+        self.store.audit("membership", actor, chat["id"],
+                         {"status": status, "title": chat.get("title")}, conn)
+        if status not in ("member", "administrator") or chat["type"] == "private":
+            return
+        gid = self.group_id
+        if gid is not None and chat["id"] != gid:
+            self.store.audit("left_unauthorised_group", actor, chat["id"], chat.get("title"), conn)
+            self.store.enqueue(conn, "leave", chat_id=chat["id"])
+            return
+        if gid is None and self.admin_id:
+            self.store.enqueue(conn, "send", chat_id=self.admin_id,
+                               text=f"I was added to “{chat.get('title')}”. "
+                                    "Send /bind inside that group to make it the support group.")
+
+    def _on_message(self, conn: sqlite3.Connection, msg: dict, edited: bool) -> None:
+        chat = msg["chat"]
+        user = msg.get("from") or {}
+        if user.get("is_bot"):
+            return
+
+        # Group upgraded to a supergroup: Telegram gives it a new id.
+        if msg.get("migrate_to_chat_id") and chat["id"] == self.group_id:
+            self.store.set("group_chat_id", msg["migrate_to_chat_id"], conn)
+            self.store.audit("group_migrated", None, chat["id"],
+                             {"new_id": msg["migrate_to_chat_id"]}, conn)
+            return
+
+        cmd, args = _command(msg, self.bot_username) if not edited else (None, "")
+
+        if chat["type"] == "private":
+            self._on_private(conn, msg, user, cmd, args)
+            return
+
+        gid = self.group_id
+        if gid is None:
+            if cmd == "bind":
+                self._bind(conn, msg, user)
+            return  # nothing is stored until a group is authorised
+
+        if chat["id"] != gid:
+            self.store.audit("ignored_other_group", user.get("id"), chat["id"], None, conn)
+            return
+
+        if cmd:
+            self._group_command(conn, msg, user, cmd)
+            return
+
+        self._store_group_message(conn, msg, user, edited)
+
+    def _on_private(self, conn, msg, user, cmd, args) -> None:
+        uid = user.get("id")
+        if cmd == "claim":
+            self._claim(conn, msg, user, args)
+            return
+        if uid is not None and uid == self.admin_id:
+            if cmd in ("status", "pause", "resume", "help", "start"):
+                self._admin_command(conn, msg["chat"]["id"], cmd)
+            else:
+                self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
+            return
+        # Anyone else: say nothing useful, store nothing they sent.
+        self.store.audit("private_message_ignored", uid, msg["chat"]["id"], None, conn)
+        if cmd == "start":
+            self.store.enqueue(conn, "send", chat_id=msg["chat"]["id"],
+                               text="Please report BizDocs issues in the BizDocs support group.")
+
+    def _claim(self, conn, msg, user, code: str) -> None:
+        uid = user.get("id")
+        chat_id = msg["chat"]["id"]
+        if self.admin_id is not None:
+            self.store.audit("claim_rejected_already_claimed", uid, chat_id, None, conn)
+            self.store.enqueue(conn, "send", chat_id=chat_id, text="This bot already has an administrator.")
+            return
+        failures = self.store.get_int("claim_failures", 0) or 0
+        if failures >= MAX_CLAIM_FAILURES:
+            self.store.audit("claim_locked", uid, chat_id, None, conn)
+            self.store.enqueue(conn, "send", chat_id=chat_id,
+                               text="Claiming is locked after too many wrong codes. Re-run the installer.")
+            return
+        if code and hmac.compare_digest(code.encode(), self.cfg.claim_code.encode()):
+            self.store.set("admin_user_id", uid, conn)
+            self.store.set("admin_name", _full_name(user) or "", conn)
+            self.store.audit("admin_claimed", uid, chat_id, {"username": user.get("username")}, conn)
+            self.store.enqueue(conn, "send", chat_id=chat_id,
+                               text="✅ You are now the BizDocs Sentinel administrator.\n\n"
+                                    "Next: open the support group and send /bind there.\n\n" + ADMIN_HELP)
+        else:
+            self.store.set("claim_failures", failures + 1, conn)
+            self.store.audit("claim_failed", uid, chat_id, {"attempt": failures + 1}, conn)
+            self.store.enqueue(conn, "send", chat_id=chat_id, text="That code is not correct.")
+
+    def _bind(self, conn, msg, user) -> None:
+        uid = user.get("id")
+        chat = msg["chat"]
+        if uid is None or uid != self.admin_id:
+            self.store.audit("unauthorised_command", uid, chat["id"], {"command": "bind"}, conn)
+            return  # stay silent in an unbound group
+        self.store.set("group_chat_id", chat["id"], conn)
+        self.store.set("group_title", chat.get("title") or "", conn)
+        self.store.audit("group_bound", uid, chat["id"], {"title": chat.get("title")}, conn)
+        self.store.enqueue(conn, "send_pin", chat_id=chat["id"], text=AI_NOTICE)
+        self.store.enqueue(conn, "send", chat_id=uid,
+                           text=f"✅ “{chat.get('title')}” is now the authorised support group "
+                                f"(id {chat['id']}). The AI notice has been posted there.")
+
+    def _group_command(self, conn, msg, user, cmd: str) -> None:
+        uid = user.get("id")
+        chat_id = msg["chat"]["id"]
+        if cmd == "bind" and uid == self.admin_id:
+            self.store.enqueue(conn, "send", chat_id=chat_id, text="This group is already authorised.",
+                               reply_to=msg["message_id"])
+            return
+        if cmd in ("status", "pause", "resume", "bind", "help"):
+            if uid != self.admin_id:
+                self.store.audit("unauthorised_command", uid, chat_id, {"command": cmd}, conn)
+                self.store.enqueue(conn, "send", chat_id=chat_id, reply_to=msg["message_id"],
+                                   text="Only the administrator can use this command.")
+                return
+            self._admin_command(conn, chat_id, cmd)
+            return
+        # Unknown /something from an employee: keep it as an ordinary message.
+        self._store_group_message(conn, msg, user, edited=False)
+
+    def _admin_command(self, conn, chat_id: int, cmd: str) -> None:
+        if cmd == "pause":
+            self.store.set("paused", "1", conn)
+            self.store.audit("paused", self.admin_id, chat_id, None, conn)
+            text = "⏸ Paused. Messages are still saved; nothing will be processed."
+        elif cmd == "resume":
+            self.store.set("paused", "0", conn)
+            self.store.audit("resumed", self.admin_id, chat_id, None, conn)
+            text = "▶️ Resumed."
+        elif cmd == "status":
+            text = self.status_text()
+        else:
+            text = ADMIN_HELP
+        self.store.enqueue(conn, "send", chat_id=chat_id, text=text)
+
+    def _store_group_message(self, conn, msg, user, edited: bool) -> None:
+        kind, file_id, file_uid = None, None, None
+        for k in MEDIA_KINDS:
+            if k in msg:
+                kind = k
+                obj = msg[k][-1] if k == "photo" else msg[k]  # largest photo size
+                file_id, file_uid = obj.get("file_id"), obj.get("file_unique_id")
+                break
+        row = {
+            "chat_id": msg["chat"]["id"],
+            "message_id": msg["message_id"],
+            "user_id": user.get("id"),
+            "username": user.get("username"),
+            "full_name": _full_name(user),
+            "sent_at": msg.get("date", 0),
+            "edit_date": msg.get("edit_date", 0) if edited else 0,
+            "text": msg.get("text"),
+            "caption": msg.get("caption"),
+            "reply_to_message_id": (msg.get("reply_to_message") or {}).get("message_id"),
+            "media_kind": kind,
+            "file_id": file_id,
+            "file_unique_id": file_uid,
+            "media_group_id": msg.get("media_group_id"),
+            "raw_json": json.dumps(msg, ensure_ascii=False),
+            "received_at": self.clock(),
+        }
+        if not self.store.save_message(conn, row):
+            self.store.audit("duplicate_message", user.get("id"), msg["chat"]["id"],
+                             {"message_id": msg["message_id"]}, conn)
+
+    # ------------------------------------------------------------------ outbox
+    def flush_outbox(self) -> None:
+        for item in self.store.pending_outbox():
+            p = json.loads(item["params"])
+            try:
+                if item["action"] == "send":
+                    self.api.send_message(p["chat_id"], p["text"], p.get("reply_to"))
+                elif item["action"] == "send_pin":
+                    sent = self.api.send_message(p["chat_id"], p["text"])
+                    try:
+                        self.api.pin(p["chat_id"], sent["message_id"])
+                    except TelegramError:
+                        pass  # bot is not a group admin; the notice is still posted
+                elif item["action"] == "leave":
+                    self.api.leave_chat(p["chat_id"])
+                self.store.outbox_result(item["id"], True)
+            except NetworkError as e:
+                self.store.outbox_result(item["id"], False, str(e))
+                raise  # stop flushing; the main loop backs off
+            except TelegramError as e:
+                if e.retry_after:
+                    self.store.outbox_result(item["id"], False, str(e))
+                    self.sleep(min(e.retry_after, 60))
+                    return
+                give_up = item["attempts"] + 1 >= OUTBOX_MAX_ATTEMPTS or 400 <= e.code < 500
+                self.store.outbox_result(item["id"], False, str(e), give_up=give_up)
+
+    # ------------------------------------------------------------------ status
+    def status_text(self) -> str:
+        last_ok = self.store.get("last_poll_ok")
+        ago = f"{int(self.clock() - float(last_ok))}s ago" if last_ok else "never"
+        up_min = int((self.clock() - self.started_at) / 60)
+        return (
+            f"BizDocs Sentinel v{VERSION}\n"
+            f"Mode: {'⏸ paused' if self.paused else '▶️ running'} · read-only phase\n"
+            f"Group: {self.store.get('group_title') or 'not bound'}\n"
+            f"Messages saved: {self.store.count('messages')}\n"
+            f"Unsent replies: {self.store.count('outbox', 'done_at IS NULL AND gave_up=0')}\n"
+            f"Last Telegram contact: {ago}\n"
+            f"Uptime: {up_min} min"
+        )
+
+    # ------------------------------------------------------------------ main loop
+    def run_forever(self, stop: Callable[[], bool] = lambda: False) -> None:
+        backoff = 2.0
+        while not stop():
+            try:
+                if self.bot_id is None:
+                    self.connect()
+                self.flush_outbox()
+                self.poll_once()
+                self.flush_outbox()
+                self.store.set("last_poll_ok", self.clock())
+                if self._offline_since is not None:
+                    mins = int((self.clock() - self._offline_since) / 60)
+                    log.info("Telegram reachable again after %s min", mins)
+                    self.store.audit("network_restored", detail={"offline_minutes": mins})
+                    if mins >= 10 and self.admin_id:
+                        with self.store.tx() as conn:
+                            self.store.enqueue(conn, "send", chat_id=self.admin_id,
+                                               text=f"⚠️ Sentinel lost its internet connection for "
+                                                    f"{mins} min. It has caught up; no messages were lost.")
+                    self._offline_since = None
+                backoff = 2.0
+            except NetworkError as e:
+                if self._offline_since is None:
+                    self._offline_since = self.clock()
+                    self.store.audit("network_down", detail=str(e))
+                log.warning("Telegram unreachable (%s); retrying in %.0fs", e, backoff)
+                self.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+            except TelegramError as e:
+                if e.code == 401:
+                    log.critical("Telegram rejected the bot token. Fix it and restart.")
+                    self.store.audit("token_rejected")
+                    raise
+                if e.code == 409:
+                    log.error("Another copy of this bot is polling Telegram. Waiting.")
+                wait = e.retry_after or backoff
+                self.sleep(wait)
+                backoff = min(backoff * 2, 60)

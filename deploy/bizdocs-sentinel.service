@@ -1,0 +1,31 @@
+[Unit]
+Description=BizDocs Sentinel (Telegram support agent)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+EnvironmentFile=/etc/bizdocs-sentinel/sentinel.env
+WorkingDirectory=/opt/bizdocs-sentinel
+ExecStart=/usr/bin/python3 -u -m sentinel
+Restart=always
+RestartSec=5
+TimeoutStopSec=70
+
+# Hardening: the service can only write to its own data folder.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/bizdocs-sentinel
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
