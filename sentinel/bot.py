@@ -18,8 +18,10 @@ import sqlite3
 import time
 from typing import Any, Callable
 
+from . import attachments as att
 from .config import VERSION, Config, redact
 from .db import Store
+from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
 
 log = logging.getLogger("sentinel")
@@ -78,6 +80,23 @@ class Sentinel:
         self.bot_username: str | None = None
         self.started_at = clock()
         self._offline_since: float | None = None
+        self.downloader = att.Downloader(store, api, cfg.data_dir, cfg.bot_token,
+                                         cfg.storage_cap_mb, clock=clock)
+        self._backfill()
+
+    def _backfill(self) -> None:
+        """Give messages saved before Phase 2 a thread and queue their files."""
+        rows = self.store.conn.execute(
+            "SELECT id, raw_json FROM messages WHERE thread_id IS NULL ORDER BY id").fetchall()
+        if not rows:
+            return
+        with self.store.tx() as conn:
+            for r in rows:
+                assign_thread(conn, r["id"], self.cfg.thread_window_sec)
+                media = att.media_of(json.loads(r["raw_json"]))
+                if media:
+                    att.queue(conn, r["id"], media[0], media[1], self.clock())
+            self.store.audit("phase2_backfill", detail={"messages": len(rows)}, conn=conn)
 
     # ------------------------------------------------------------------ state
     @property
@@ -104,7 +123,9 @@ class Sentinel:
     def poll_once(self) -> int:
         """One getUpdates round. Returns number of updates processed."""
         offset = self.store.get_int("tg_offset")
-        updates = self.api.get_updates(offset, self.cfg.poll_timeout)
+        # Short poll while files are waiting, so downloads are not held up.
+        timeout = 1 if self.downloader.has_work() else self.cfg.poll_timeout
+        updates = self.api.get_updates(offset, timeout)
         for upd in updates:
             self.process_update(upd)
         return len(updates)
@@ -303,9 +324,23 @@ class Sentinel:
             "raw_json": json.dumps(msg, ensure_ascii=False),
             "received_at": self.clock(),
         }
-        if not self.store.save_message(conn, row):
+        row_id = self.store.save_message(conn, row)
+        if row_id is None:
             self.store.audit("duplicate_message", user.get("id"), msg["chat"]["id"],
                              {"message_id": msg["message_id"]}, conn)
+            return
+        assign_thread(conn, row_id, self.cfg.thread_window_sec)
+        media = att.media_of(msg)
+        if media and not edited:
+            att.queue(conn, row_id, media[0], media[1], self.clock())
+
+    # ------------------------------------------------------------------ housekeeping
+    def housekeeping(self) -> None:
+        self.downloader.run()
+        with self.store.tx() as conn:
+            ready = close_quiet_threads(conn, self.cfg.thread_quiet_sec, self.clock())
+            for tid in ready:
+                self.store.audit("thread_ready", chat_id=self.group_id, detail={"thread": tid}, conn=conn)
 
     # ------------------------------------------------------------------ outbox
     def flush_outbox(self) -> None:
@@ -336,15 +371,23 @@ class Sentinel:
 
     # ------------------------------------------------------------------ status
     def status_text(self) -> str:
+        c = self.store.count
         last_ok = self.store.get("last_poll_ok")
         ago = f"{int(self.clock() - float(last_ok))}s ago" if last_ok else "never"
         up_min = int((self.clock() - self.started_at) / 60)
+        files_done = c("attachments", "status='done'")
+        files_wait = c("attachments", "status='pending'")
+        files_bad = c("attachments", "status IN ('failed','too_large','skipped')")
+        t_open = c("threads", "status='open'")
+        t_ready = c("threads", "status='ready'")
         return (
             f"BizDocs Sentinel v{VERSION}\n"
             f"Mode: {'⏸ paused' if self.paused else '▶️ running'} · read-only phase\n"
             f"Group: {self.store.get('group_title') or 'not bound'}\n"
-            f"Messages saved: {self.store.count('messages')}\n"
-            f"Unsent replies: {self.store.count('outbox', 'done_at IS NULL AND gave_up=0')}\n"
+            f"Messages saved: {c('messages')}\n"
+            f"Files saved: {files_done} ({files_wait} waiting, {files_bad} not saved)\n"
+            f"Draft tickets: {t_open} collecting, {t_ready} ready\n"
+            f"Unsent replies: {c('outbox', 'done_at IS NULL AND gave_up=0')}\n"
             f"Last Telegram contact: {ago}\n"
             f"Uptime: {up_min} min"
         )
@@ -359,6 +402,7 @@ class Sentinel:
                 self.flush_outbox()
                 self.poll_once()
                 self.flush_outbox()
+                self.housekeeping()
                 self.store.set("last_poll_ok", self.clock())
                 if self._offline_since is not None:
                     mins = int((self.clock() - self._offline_since) / 60)

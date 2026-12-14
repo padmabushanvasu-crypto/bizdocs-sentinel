@@ -70,7 +70,49 @@ CREATE TABLE IF NOT EXISTS outbox (
     gave_up     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_outbox_pending ON outbox(done_at, gave_up);
+
+-- Phase 2: downloaded files. One row per media message.
+CREATE TABLE IF NOT EXISTS attachments (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_row_id  INTEGER NOT NULL REFERENCES messages(id),
+    kind            TEXT NOT NULL,           -- photo | voice | audio | document | video | video_note
+    file_id         TEXT NOT NULL,
+    file_unique_id  TEXT,
+    mime_type       TEXT,
+    file_name       TEXT,                    -- original name for documents (display only)
+    declared_size   INTEGER,
+    duration        INTEGER,                 -- seconds, for voice/audio/video
+    status          TEXT NOT NULL DEFAULT 'pending',  -- pending | done | too_large | skipped | failed
+    local_path      TEXT,                    -- relative to data_dir
+    size            INTEGER,
+    sha256          TEXT,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    next_try_at     REAL NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL,
+    downloaded_at   REAL,
+    UNIQUE (message_row_id)
+);
+CREATE INDEX IF NOT EXISTS ix_attach_status ON attachments(status, next_try_at);
+
+-- Phase 2: related messages grouped into one draft ticket ("thread").
+CREATE TABLE IF NOT EXISTS threads (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id         INTEGER NOT NULL,
+    starter_user_id INTEGER,
+    status          TEXT NOT NULL DEFAULT 'open',   -- open | ready | (later phases: triaged, ...)
+    opened_at       REAL NOT NULL,
+    last_activity   REAL NOT NULL,
+    ready_at        REAL,
+    message_count   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_threads_status ON threads(status, last_activity);
 """
+
+# Columns added after the first release. Applied once, in order, on startup.
+MIGRATIONS = [
+    ("messages", "thread_id", "ALTER TABLE messages ADD COLUMN thread_id INTEGER REFERENCES threads(id)"),
+]
 
 
 class Store:
@@ -82,6 +124,14 @@ class Store:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        for table, column, ddl in MIGRATIONS:
+            cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                self.conn.execute(ddl)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS ix_messages_thread ON messages(thread_id)")
 
     def close(self) -> None:
         self.conn.close()
@@ -137,11 +187,12 @@ class Store:
         )
 
     # ---- messages -------------------------------------------------------
-    def save_message(self, conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+    def save_message(self, conn: sqlite3.Connection, row: dict[str, Any]) -> int | None:
+        """Insert a message; return its row id, or None if it was a duplicate."""
         cols = ",".join(row)
         qs = ",".join("?" for _ in row)
         cur = conn.execute(f"INSERT OR IGNORE INTO messages({cols}) VALUES({qs})", tuple(row.values()))
-        return cur.rowcount == 1
+        return cur.lastrowid if cur.rowcount == 1 else None
 
     # ---- outbox ---------------------------------------------------------
     def enqueue(self, conn: sqlite3.Connection, action: str, **params: Any) -> None:
@@ -166,5 +217,5 @@ class Store:
             )
 
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
-        assert table in {"messages", "audit_log", "updates_seen", "outbox"}
+        assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

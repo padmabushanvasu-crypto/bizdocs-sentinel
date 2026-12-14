@@ -26,9 +26,39 @@ class TelegramError(Exception):
         self.retry_after = retry_after
 
 
+class FileTooLarge(Exception):
+    pass
+
+
 class TelegramAPI:
     def __init__(self, token: str, base: str = "https://api.telegram.org"):
         self._url = f"{base}/bot{token}/"
+        self._file_url = f"{base}/file/bot{token}/"
+
+    def get_file(self, file_id: str) -> dict:
+        return self.call("getFile", {"file_id": file_id})
+
+    def download_file(self, file_path: str, dest, max_bytes: int, timeout: float = 120) -> int:
+        """Stream a Telegram file into the open binary file `dest`. Returns bytes written."""
+        req = urllib.request.Request(self._file_url + file_path)
+        written = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise FileTooLarge(f"over {max_bytes} bytes")
+                    dest.write(chunk)
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                raise NetworkError(f"download: HTTP {e.code}") from None
+            raise TelegramError(e.code, "file download refused") from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            raise NetworkError(f"download: {type(e).__name__}") from None
+        return written
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 30) -> Any:
         data = json.dumps(params or {}).encode()

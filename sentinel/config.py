@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 class ConfigError(RuntimeError):
@@ -23,6 +23,9 @@ class Config:
     claim_code: str
     api_base: str = "https://api.telegram.org"
     poll_timeout: int = 50
+    thread_window_sec: int = 300   # same sender within 5 min continues their thread
+    thread_quiet_sec: int = 180    # thread is ready after 3 min of silence
+    storage_cap_mb: int = 2000     # stop downloading when attachments use this much disk
 
     @property
     def db_path(self) -> Path:
@@ -45,6 +48,9 @@ class Config:
             claim_code=claim,
             api_base=env.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/"),
             poll_timeout=int(env.get("SENTINEL_POLL_TIMEOUT", "50")),
+            thread_window_sec=int(env.get("SENTINEL_THREAD_WINDOW_SEC", "300")),
+            thread_quiet_sec=int(env.get("SENTINEL_THREAD_QUIET_SEC", "180")),
+            storage_cap_mb=int(env.get("SENTINEL_STORAGE_CAP_MB", "2000")),
         )
 
 

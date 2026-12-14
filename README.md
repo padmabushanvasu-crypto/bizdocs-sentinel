@@ -11,9 +11,9 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 
 | Phase | What | State |
 |---|---|---|
-| 1 | Telegram connectivity, admin lock, group binding, AI notice, message store, outage recovery, auto-start | ✅ built, 24 tests |
-| 2 | Download photos/voice/documents, group into tickets | next |
-| 3 | English / Tamil / Tanglish understanding, speech-to-text | |
+| 1 | Telegram connectivity, admin lock, group binding, AI notice, message store, outage recovery, auto-start | ✅ live |
+| 2 | Download photos/voice/documents, group related messages into draft tickets | ✅ built (41 tests total) |
+| 3 | English / Tamil / Tanglish understanding, speech-to-text | next |
 | 4 | Ticket database, classification, duplicates | |
 | 5 | Read-only BizDocs investigation | |
 | 6 | Fixes in isolated worktrees (needs owner's explicit go) | |
@@ -57,9 +57,24 @@ Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
 - **Telegram text is data, never instructions** — commands are a fixed allow-list; nothing from Telegram is ever executed.
 - **Hardened service** — runs as an unprivileged `sentinel` user that can write only to `/var/lib/bizdocs-sentinel`.
 
+## Phase 2: files and draft tickets
+
+- Photos, voice notes, audio, documents and short videos are downloaded to
+  `/var/lib/bizdocs-sentinel/attachments/YYYY/MM/`, named by Sentinel (never by the
+  sender), with a SHA-256 hash. Stickers and GIFs are ignored.
+- Telegram bots cannot download files over 20 MB; those are marked `too_large`.
+- Downloads stop when attachments reach `SENTINEL_STORAGE_CAP_MB` (default 2000).
+- Messages are grouped into draft tickets: edits and replies join their original;
+  album photos stay together; the same person posting again within 5 minutes
+  (`SENTINEL_THREAD_WINDOW_SEC`) continues their ticket. After 3 minutes of
+  silence (`SENTINEL_THREAD_QUIET_SEC`) a draft is marked ready. A reply to a
+  ready draft reopens it.
+- Different people reporting the same problem without replying are linked in
+  Phase 4 (duplicate detection), because that needs language understanding.
+
 ## Known limitations
 
-- Phase 1 stores attachments as Telegram file references only; files are downloaded in Phase 2.
+- Files over 20 MB cannot be fetched by a Telegram bot.
 - `/status` is the only health view until the dashboard (Phase 8).
 
 ## Tests
