@@ -21,6 +21,7 @@ from typing import Any, Callable
 from . import attachments as att
 from .config import VERSION, Config, redact
 from .db import Store
+from .stt import SarvamClient, Transcriber
 from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
 
@@ -44,6 +45,7 @@ ADMIN_HELP = (
     "/status – health and counters\n"
     "/pause – stop processing (messages are still saved)\n"
     "/resume – resume processing\n"
+    "/voice – last 3 voice-note transcripts (private chat only)\n"
     "/bind – (inside the support group) authorise that group"
 )
 
@@ -82,7 +84,16 @@ class Sentinel:
         self._offline_since: float | None = None
         self.downloader = att.Downloader(store, api, cfg.data_dir, cfg.bot_token,
                                          cfg.storage_cap_mb, clock=clock)
+        self.transcriber = Transcriber(
+            store, cfg.data_dir,
+            SarvamClient(cfg.sarvam_api_key) if cfg.sarvam_api_key else None,
+            cfg.stt_monthly_minutes, self._notify_admin, clock=clock)
         self._backfill()
+
+    def _notify_admin(self, text: str) -> None:
+        if self.admin_id:
+            with self.store.tx() as conn:
+                self.store.enqueue(conn, "send", chat_id=self.admin_id, text=text)
 
     def _backfill(self) -> None:
         """Give messages saved before Phase 2 a thread and queue their files."""
@@ -124,7 +135,8 @@ class Sentinel:
         """One getUpdates round. Returns number of updates processed."""
         offset = self.store.get_int("tg_offset")
         # Short poll while files are waiting, so downloads are not held up.
-        timeout = 1 if self.downloader.has_work() else self.cfg.poll_timeout
+        busy = self.downloader.has_work() or self.transcriber.has_work()
+        timeout = 1 if busy else self.cfg.poll_timeout
         updates = self.api.get_updates(offset, timeout)
         for upd in updates:
             self.process_update(upd)
@@ -215,7 +227,7 @@ class Sentinel:
             self._claim(conn, msg, user, args)
             return
         if uid is not None and uid == self.admin_id:
-            if cmd in ("status", "pause", "resume", "help", "start"):
+            if cmd in ("status", "pause", "resume", "help", "start", "voice"):
                 self._admin_command(conn, msg["chat"]["id"], cmd)
             else:
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
@@ -294,6 +306,8 @@ class Sentinel:
             text = "▶️ Resumed."
         elif cmd == "status":
             text = self.status_text()
+        elif cmd == "voice" and chat_id == self.admin_id:
+            text = self.recent_transcripts()
         else:
             text = ADMIN_HELP
         self.store.enqueue(conn, "send", chat_id=chat_id, text=text)
@@ -337,6 +351,8 @@ class Sentinel:
     # ------------------------------------------------------------------ housekeeping
     def housekeeping(self) -> None:
         self.downloader.run()
+        if not self.paused:
+            self.transcriber.run()
         with self.store.tx() as conn:
             ready = close_quiet_threads(conn, self.cfg.thread_quiet_sec, self.clock())
             for tid in ready:
@@ -380,6 +396,14 @@ class Sentinel:
         files_bad = c("attachments", "status IN ('failed','too_large','skipped')")
         t_open = c("threads", "status='open'")
         t_ready = c("threads", "status='ready'")
+        if self.transcriber.enabled:
+            used = int(self.transcriber.used_seconds_this_month() / 60)
+            v_done = c("transcripts", "status='done'")
+            v_wait = c("transcripts", "status='pending'")
+            stt = (f"Voice notes transcribed: {v_done} ({v_wait} waiting) · "
+                   f"{used}/{self.cfg.stt_monthly_minutes} min this month")
+        else:
+            stt = "Voice notes transcribed: off (no Sarvam key)"
         return (
             f"BizDocs Sentinel v{VERSION}\n"
             f"Mode: {'⏸ paused' if self.paused else '▶️ running'} · read-only phase\n"
@@ -387,10 +411,29 @@ class Sentinel:
             f"Messages saved: {c('messages')}\n"
             f"Files saved: {files_done} ({files_wait} waiting, {files_bad} not saved)\n"
             f"Draft tickets: {t_open} collecting, {t_ready} ready\n"
+            f"{stt}\n"
             f"Unsent replies: {c('outbox', 'done_at IS NULL AND gave_up=0')}\n"
             f"Last Telegram contact: {ago}\n"
             f"Uptime: {up_min} min"
         )
+
+    def recent_transcripts(self, n: int = 3) -> str:
+        rows = self.store.conn.execute(
+            "SELECT t.status, t.text, t.language_code, t.billed_seconds, t.last_error, m.full_name "
+            "FROM transcripts t JOIN attachments a ON a.id=t.attachment_id "
+            "JOIN messages m ON m.id=a.message_row_id ORDER BY t.id DESC LIMIT ?", (n,)).fetchall()
+        if not self.transcriber.enabled:
+            return "Speech-to-text is not set up yet (no Sarvam key on the server)."
+        if not rows:
+            return "No voice notes transcribed yet."
+        out = []
+        for r in rows:
+            who = r["full_name"] or "someone"
+            if r["status"] == "done":
+                out.append(f"🎙 {who} · {int(r['billed_seconds'])}s · {r['language_code'] or '?'}\n{r['text'] or '(silence)'}")
+            else:
+                out.append(f"🎙 {who} · {r['status']}" + (f" ({r['last_error']})" if r["last_error"] else ""))
+        return "\n\n".join(out)
 
     # ------------------------------------------------------------------ main loop
     def run_forever(self, stop: Callable[[], bool] = lambda: False) -> None:

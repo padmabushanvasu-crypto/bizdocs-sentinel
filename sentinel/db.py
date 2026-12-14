@@ -107,6 +107,28 @@ CREATE TABLE IF NOT EXISTS threads (
     message_count   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_threads_status ON threads(status, last_activity);
+
+-- Phase 3: speech-to-text of voice notes. The audio file is kept unchanged.
+CREATE TABLE IF NOT EXISTS transcripts (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    attachment_id        INTEGER NOT NULL UNIQUE REFERENCES attachments(id),
+    status               TEXT NOT NULL DEFAULT 'pending',  -- pending | done | failed | over_budget
+    text                 TEXT,
+    language_code        TEXT,
+    language_probability REAL,
+    provider             TEXT,
+    model                TEXT,
+    mode                 TEXT,
+    pieces               INTEGER,
+    billed_seconds       REAL NOT NULL DEFAULT 0,
+    month                TEXT,                              -- YYYY-MM, for the spending cap
+    attempts             INTEGER NOT NULL DEFAULT 0,
+    last_error           TEXT,
+    next_try_at          REAL NOT NULL DEFAULT 0,
+    created_at           REAL NOT NULL,
+    done_at              REAL
+);
+CREATE INDEX IF NOT EXISTS ix_transcripts_status ON transcripts(status, next_try_at);
 """
 
 # Columns added after the first release. Applied once, in order, on startup.
@@ -217,5 +239,5 @@ class Store:
             )
 
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
-        assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads"}
+        assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

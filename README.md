@@ -13,7 +13,8 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 |---|---|---|
 | 1 | Telegram connectivity, admin lock, group binding, AI notice, message store, outage recovery, auto-start | ✅ live |
 | 2 | Download photos/voice/documents, group related messages into draft tickets | ✅ built (41 tests total) |
-| 3 | English / Tamil / Tanglish understanding, speech-to-text | next |
+| 3a | Voice notes → text with Sarvam (Tamil / Tanglish / English) | ✅ built (50 tests total) |
+| 3b | Understanding messages and screenshots with Claude | next |
 | 4 | Ticket database, classification, duplicates | |
 | 5 | Read-only BizDocs investigation | |
 | 6 | Fixes in isolated worktrees (needs owner's explicit go) | |
@@ -43,6 +44,7 @@ Then in Telegram:
 | Live log | `journalctl -u bizdocs-sentinel -f` |
 | Update to latest | `sentinel-update` (prints the rollback command if it fails) |
 | Change bot token | `bash install.sh --reset-token` |
+| Set a key or setting | `sentinel-secret NAME` (e.g. `SARVAM_API_KEY`) |
 
 Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
 
@@ -71,6 +73,19 @@ Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
   ready draft reopens it.
 - Different people reporting the same problem without replying are linked in
   Phase 4 (duplicate detection), because that needs language understanding.
+
+## Phase 3a: voice notes to text
+
+- Uses Sarvam AI `saaras:v4` in `codemix` mode: Tamil words stay in Tamil script,
+  English terms (GRN, DC, qty) stay in English. Language is auto-detected.
+- Notes over 28 s are cut into 25 s pieces with ffmpeg (Sarvam's live API limit is 30 s).
+- The original audio is kept unchanged; the transcript is stored alongside it.
+- Spending cap: `SENTINEL_STT_MONTHLY_MINUTES` (default 600 ≈ ₹300/month). When hit,
+  transcription pauses and the admin is told once.
+- A rejected key never loses notes: they wait and the admin is told once a day.
+- Admin command `/voice` (private chat only) shows the last 3 transcripts.
+- Set the key on the server with `sentinel-secret SARVAM_API_KEY` (hidden input,
+  checked live with Sarvam before saving).
 
 ## Known limitations
 

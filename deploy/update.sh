@@ -1,15 +1,43 @@
 #!/usr/bin/env bash
-# Pull the latest BizDocs Sentinel and restart it. Run as root: sentinel-update
+# Pull the latest BizDocs Sentinel, install anything new it needs, restart it.
+# Run as root: sentinel-update
 set -euo pipefail
 APP_DIR=/opt/bizdocs-sentinel
 [[ $EUID -eq 0 ]] || { echo "Run as root."; exit 1; }
-before=$(git -C "$APP_DIR" rev-parse --short HEAD)
-git -C "$APP_DIR" fetch -q origin main
-git -C "$APP_DIR" reset -q --hard origin/main
+
+if [[ -z ${SENTINEL_UPDATE_STAGE2:-} ]]; then
+  before=$(git -C "$APP_DIR" rev-parse --short HEAD)
+  git -C "$APP_DIR" fetch -q origin main
+  git -C "$APP_DIR" reset -q --hard origin/main
+  # Re-run the freshly pulled copy of this script, so updates to the updater apply at once.
+  install -m 755 "$APP_DIR/deploy/update.sh" /usr/local/bin/sentinel-update
+  SENTINEL_UPDATE_STAGE2=1 SENTINEL_BEFORE=$before exec /usr/local/bin/sentinel-update
+fi
+before=${SENTINEL_BEFORE:-unknown}
 after=$(git -C "$APP_DIR" rev-parse --short HEAD)
+
+# System packages the current version needs.
+missing=()
+while read -r pkg; do
+  [[ -z $pkg || $pkg == \#* ]] && continue
+  dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+done < "$APP_DIR/deploy/packages.txt"
+if (( ${#missing[@]} )); then
+  echo "Installing: ${missing[*]}"
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
+fi
+
+install -m 755 "$APP_DIR/deploy/sentinel-secret.sh" /usr/local/bin/sentinel-secret
 install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" /etc/systemd/system/bizdocs-sentinel.service
 systemctl daemon-reload
 systemctl restart bizdocs-sentinel
 sleep 3
-systemctl is-active -q bizdocs-sentinel && echo "Updated $before -> $after and running." \
-  || { journalctl -u bizdocs-sentinel -n 30 --no-pager; echo "Service failed to start; roll back with: git -C $APP_DIR reset --hard $before && systemctl restart bizdocs-sentinel"; exit 1; }
+if systemctl is-active -q bizdocs-sentinel; then
+  echo "Updated $before -> $after and running."
+else
+  journalctl -u bizdocs-sentinel -n 30 --no-pager
+  echo "Service failed to start. Roll back with:"
+  echo "  git -C $APP_DIR reset --hard $before && systemctl restart bizdocs-sentinel"
+  exit 1
+fi

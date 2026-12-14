@@ -23,7 +23,7 @@ command -v apt-get >/dev/null || fail "This installer expects Ubuntu or Debian."
 say "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git python3 python3-venv sqlite3 ca-certificates curl ufw unattended-upgrades >/dev/null
+apt-get install -y -qq git python3 sqlite3 ca-certificates curl ffmpeg ufw unattended-upgrades >/dev/null
 
 say "Turning on automatic security updates and the firewall"
 dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
@@ -69,17 +69,23 @@ BOT_NAME=$(echo "$ME" | python3 -c 'import json,sys; print(json.load(sys.stdin)[
 CLAIM_CODE=$(python3 -c 'import secrets; print(f"{secrets.randbelow(10**8):08d}")')
 
 umask 077
-cat >"$ENV_FILE" <<EOF
-TELEGRAM_BOT_TOKEN=$TOKEN
-SENTINEL_CLAIM_CODE=$CLAIM_CODE
-SENTINEL_DATA_DIR=$DATA_DIR
-EOF
-chmod 600 "$ENV_FILE"
+{
+  echo "TELEGRAM_BOT_TOKEN=$TOKEN"
+  echo "SENTINEL_CLAIM_CODE=$CLAIM_CODE"
+  echo "SENTINEL_DATA_DIR=$DATA_DIR"
+  # keep every other key already saved (Sarvam, Claude, settings...)
+  if [[ -f $ENV_FILE ]]; then
+    grep -v -E '^(TELEGRAM_BOT_TOKEN|SENTINEL_CLAIM_CODE|SENTINEL_DATA_DIR)=' "$ENV_FILE" || true
+  fi
+} >"$ENV_FILE.new"
+chmod 600 "$ENV_FILE.new"
+mv "$ENV_FILE.new" "$ENV_FILE"
 unset TOKEN existing_token
 
 say "Installing the background service"
 install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" /etc/systemd/system/$SVC.service
 install -m 755 "$APP_DIR/deploy/update.sh" /usr/local/bin/sentinel-update
+install -m 755 "$APP_DIR/deploy/sentinel-secret.sh" /usr/local/bin/sentinel-secret
 systemctl daemon-reload
 systemctl enable -q $SVC
 systemctl restart $SVC
@@ -90,7 +96,7 @@ cat <<EOF
 
 $(printf '\033[1;32m')✅ BizDocs Sentinel is running and will start automatically after reboots.$(printf '\033[0m')
 
-Next, on your phone:
+Next, on your phone (skip if you already claimed the bot - the code then does nothing):
   1. In Telegram, open a private chat with @$BOT_NAME
   2. Send exactly:   /claim $CLAIM_CODE
   3. Then open the BizDocs support group and send:   /bind
@@ -99,4 +105,5 @@ Useful commands on this server:
   systemctl status $SVC         – is it running?
   journalctl -u $SVC -f         – live log
   sentinel-update               – install the latest version
+  sentinel-secret NAME          – safely set a key, e.g. sentinel-secret SARVAM_API_KEY
 EOF

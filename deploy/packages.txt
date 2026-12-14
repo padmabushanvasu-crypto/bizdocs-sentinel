@@ -1,0 +1,7 @@
+# Ubuntu packages Sentinel needs. sentinel-update installs any that are missing.
+git
+python3
+sqlite3
+ca-certificates
+curl
+ffmpeg
