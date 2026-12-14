@@ -8,7 +8,7 @@ ENV_FILE=/etc/bizdocs-sentinel/sentinel.env
 SVC=bizdocs-sentinel
 
 SECRETS="SARVAM_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GITHUB_TOKEN"
-SETTINGS="SENTINEL_STT_MONTHLY_MINUTES SENTINEL_STORAGE_CAP_MB SENTINEL_THREAD_WINDOW_SEC SENTINEL_THREAD_QUIET_SEC"
+SETTINGS="SENTINEL_STT_MONTHLY_MINUTES SENTINEL_AI_DAILY_RUNS SENTINEL_STORAGE_CAP_MB SENTINEL_THREAD_WINDOW_SEC SENTINEL_THREAD_QUIET_SEC"
 
 say()  { printf '\033[1;34m%s\033[0m\n' "$*"; }
 fail() { printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -52,6 +52,24 @@ if [[ $NAME == SARVAM_API_KEY ]]; then
     401|403) fail "Sarvam rejected that key (HTTP $code). Nothing changed." ;;
     *) echo "Could not confirm the key (HTTP ${code:-none}); saving it anyway." ;;
   esac
+fi
+
+if [[ $NAME == CLAUDE_CODE_OAUTH_TOKEN ]]; then
+  say "Checking the token with Claude (one tiny request)..."
+  if ! command -v claude >/dev/null; then
+    echo "Claude Code is not installed yet; run sentinel-update first. Saving the token anyway."
+  else
+    # exported (not passed as an argument) so the token never appears in the process list
+    check=$(cd /tmp && export CLAUDE_CODE_OAUTH_TOKEN="$VALUE" HOME=/var/lib/bizdocs-sentinel DISABLE_AUTOUPDATER=1 \
+            && timeout 120 runuser -u sentinel -- claude -p "Reply with the single word OK" \
+            --max-turns 1 --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" 2>&1 | tail -3 || true)
+    if grep -qi "ok" <<<"$check" && ! grep -qiE "invalid|login|unauthor|error" <<<"$check"; then
+      say "✅ Claude accepted the token."
+    else
+      echo "Claude said: $check"
+      fail "Claude did not accept that token. Nothing changed."
+    fi
+  fi
 fi
 
 # ---- write ------------------------------------------------------------------

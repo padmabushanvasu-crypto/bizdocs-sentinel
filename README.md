@@ -14,7 +14,8 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 1 | Telegram connectivity, admin lock, group binding, AI notice, message store, outage recovery, auto-start | ✅ live |
 | 2 | Download photos/voice/documents, group related messages into draft tickets | ✅ built (41 tests total) |
 | 3a | Voice notes → text with Sarvam (Tamil / Tanglish / English) | ✅ built (50 tests total) |
-| 3b | Understanding messages and screenshots with Claude | next |
+| 3b–4 | Claude reads each draft (text, transcripts, screenshots) → ticket BD-0001, type, priority, duplicates, clarification questions | ✅ built (66 tests total) |
+| 5 | Read-only investigation of the BizDocs code | next |
 | 4 | Ticket database, classification, duplicates | |
 | 5 | Read-only BizDocs investigation | |
 | 6 | Fixes in isolated worktrees (needs owner's explicit go) | |
@@ -86,6 +87,28 @@ Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
 - Admin command `/voice` (private chat only) shows the last 3 transcripts.
 - Set the key on the server with `sentinel-secret SARVAM_API_KEY` (hidden input,
   checked live with Sarvam before saving).
+
+## Phase 3b–4: Claude triage and tickets
+
+- Each ready draft goes to Claude Code (`claude -p`, Sonnet) on the owner's Claude plan
+  (`CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`). `--bare` is not used because it
+  ignores the plan token.
+- Locked down: only the Read tool, only inside a fresh folder holding copies of that
+  draft's screenshots; shell, edits, web and sub-agents are blocked; permission mode
+  `dontAsk`. Only allow-listed environment variables reach Claude.
+- Before sending: phone numbers, emails, bank/IFSC/PAN/GSTIN/UPI are masked; names are
+  replaced by "Employee A/B". Document numbers, item codes and quantities are kept.
+  Screenshots are sent as they are (they cannot be masked).
+- Claude answers with JSON (validated against a schema and again by Sentinel):
+  type, priority, severity, English title/summary, affected module, document numbers,
+  defect vs business change, duplicate of, clarification question, injection flag.
+- Outcomes: unrelated chat → nothing posted; unclear → one question in the reporter's
+  style (reply to it to answer, which re-runs triage); duplicate → linked; business
+  change → "needs your decision"; otherwise → "📝 Logged BD-0001".
+- Anything Claude writes for the group is stripped of links, @mentions and markup.
+- Limits: `SENTINEL_AI_DAILY_RUNS` (default 40). Login problems or plan limits pause
+  triage for an hour and tell the owner once a day; nothing is lost.
+- Owner commands (private chat): `/tickets`, `/ticket BD-0001`, `/retry N`.
 
 ## Known limitations
 

@@ -39,6 +39,11 @@ def assign_thread(conn: sqlite3.Connection, msg_row_id: int, window_sec: int) ->
     if tid is None and m["reply_to_message_id"]:
         tid, rule = _thread_of(conn, "chat_id=? AND message_id=?",
                                (chat, m["reply_to_message_id"])), "reply"
+        if tid is None:  # a reply to one of the bot's own messages (e.g. a clarification question)
+            row = conn.execute("SELECT thread_id FROM bot_messages WHERE chat_id=? AND message_id=?",
+                               (chat, m["reply_to_message_id"])).fetchone()
+            if row and row[0]:
+                tid, rule = row[0], "reply_to_bot"
     if tid is None and m["media_group_id"]:
         tid, rule = _thread_of(conn, "chat_id=? AND media_group_id=? AND id<>?",
                                (chat, m["media_group_id"], msg_row_id)), "album"
@@ -64,8 +69,8 @@ def assign_thread(conn: sqlite3.Connection, msg_row_id: int, window_sec: int) ->
     conn.execute(
         "UPDATE threads SET message_count=message_count+1, "
         "last_activity=MAX(last_activity, ?), "
-        "status=CASE WHEN status='ready' THEN 'open' ELSE status END, "
-        "ready_at=CASE WHEN status='ready' THEN NULL ELSE ready_at END "
+        "status=CASE WHEN status IN ('ready','triaged','ignored') THEN 'open' ELSE status END, "
+        "ready_at=CASE WHEN status IN ('ready','triaged','ignored') THEN NULL ELSE ready_at END "
         "WHERE id=?",
         (sent, tid),
     )

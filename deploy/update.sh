@@ -28,6 +28,7 @@ if (( ${#missing[@]} )); then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
 fi
 
+bash "$APP_DIR/deploy/system-setup.sh"
 install -m 755 "$APP_DIR/deploy/sentinel-secret.sh" /usr/local/bin/sentinel-secret
 install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" /etc/systemd/system/bizdocs-sentinel.service
 systemctl daemon-reload

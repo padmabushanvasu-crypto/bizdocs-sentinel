@@ -5,3 +5,4 @@ sqlite3
 ca-certificates
 curl
 ffmpeg
+gnupg

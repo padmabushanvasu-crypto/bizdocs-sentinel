@@ -129,11 +129,63 @@ CREATE TABLE IF NOT EXISTS transcripts (
     done_at              REAL
 );
 CREATE INDEX IF NOT EXISTS ix_transcripts_status ON transcripts(status, next_try_at);
+
+-- Phase 4: tickets created from triaged threads.
+CREATE TABLE IF NOT EXISTS tickets (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                   TEXT NOT NULL UNIQUE,          -- BD-0001
+    thread_id              INTEGER NOT NULL UNIQUE REFERENCES threads(id),
+    chat_id                INTEGER NOT NULL,
+    reporter_user_id       INTEGER,
+    reporter_name          TEXT,
+    status                 TEXT NOT NULL,   -- triaged | needs_info | awaiting_owner | duplicate | closed ...
+    category               TEXT,
+    priority               TEXT,
+    severity               TEXT,
+    title                  TEXT,
+    summary_en             TEXT,
+    affected_area          TEXT,
+    document_refs          TEXT,            -- JSON list
+    defect_or_change       TEXT,
+    original_language      TEXT,
+    clarification_question TEXT,
+    duplicate_of_id        INTEGER REFERENCES tickets(id),
+    confidence             REAL,
+    injection_detected     INTEGER NOT NULL DEFAULT 0,
+    screenshot_findings    TEXT,
+    report_count           INTEGER NOT NULL DEFAULT 1,
+    ai_runs                INTEGER NOT NULL DEFAULT 0,
+    last_ai_json           TEXT,
+    created_at             REAL NOT NULL,
+    updated_at             REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_tickets_status ON tickets(status);
+
+CREATE TABLE IF NOT EXISTS ticket_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id  INTEGER NOT NULL REFERENCES tickets(id),
+    ts         REAL NOT NULL,
+    event      TEXT NOT NULL,
+    detail     TEXT
+);
+
+-- Messages the bot posted in the group, so a reply to the bot joins the right ticket.
+CREATE TABLE IF NOT EXISTS bot_messages (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    thread_id  INTEGER,
+    ticket_id  INTEGER,
+    kind       TEXT,
+    sent_at    REAL NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
 """
 
 # Columns added after the first release. Applied once, in order, on startup.
 MIGRATIONS = [
     ("messages", "thread_id", "ALTER TABLE messages ADD COLUMN thread_id INTEGER REFERENCES threads(id)"),
+    ("threads", "ai_attempts", "ALTER TABLE threads ADD COLUMN ai_attempts INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "next_try_at", "ALTER TABLE threads ADD COLUMN next_try_at REAL NOT NULL DEFAULT 0"),
 ]
 
 
@@ -239,5 +291,6 @@ class Store:
             )
 
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
-        assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts"}
+        assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts",
+                         "tickets", "ticket_events", "bot_messages"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

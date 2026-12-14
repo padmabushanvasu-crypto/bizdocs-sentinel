@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 class ConfigError(RuntimeError):
@@ -28,6 +28,10 @@ class Config:
     storage_cap_mb: int = 2000     # stop downloading when attachments use this much disk
     sarvam_api_key: str = ""       # empty = voice notes are saved but not transcribed
     stt_monthly_minutes: int = 600 # spending cap for speech-to-text (~Rs 300/month on Sarvam)
+    claude_auth: bool = False      # a Claude plan token or API key is configured
+    claude_bin: str = "claude"
+    claude_model: str = "sonnet"
+    ai_daily_runs: int = 40        # max Claude triage runs per day (protects plan limits)
 
     @property
     def db_path(self) -> Path:
@@ -55,6 +59,11 @@ class Config:
             storage_cap_mb=int(env.get("SENTINEL_STORAGE_CAP_MB", "2000")),
             sarvam_api_key=env.get("SARVAM_API_KEY", "").strip(),
             stt_monthly_minutes=int(env.get("SENTINEL_STT_MONTHLY_MINUTES", "600")),
+            claude_auth=bool(env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+                             or env.get("ANTHROPIC_API_KEY", "").strip()),
+            claude_bin=env.get("SENTINEL_CLAUDE_BIN", "claude"),
+            claude_model=env.get("SENTINEL_CLAUDE_MODEL", "sonnet"),
+            ai_daily_runs=int(env.get("SENTINEL_AI_DAILY_RUNS", "40")),
         )
 
 

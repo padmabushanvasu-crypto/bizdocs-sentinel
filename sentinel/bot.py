@@ -21,7 +21,9 @@ from typing import Any, Callable
 from . import attachments as att
 from .config import VERSION, Config, redact
 from .db import Store
+from .claude_runner import ClaudeRunner
 from .stt import SarvamClient, Transcriber
+from .triage import Triage
 from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
 
@@ -46,6 +48,7 @@ ADMIN_HELP = (
     "/pause – stop processing (messages are still saved)\n"
     "/resume – resume processing\n"
     "/voice – last 3 voice-note transcripts (private chat only)\n"
+    "/tickets – open tickets · /ticket BD-0001 – details · /retry N – re-run a failed draft\n"
     "/bind – (inside the support group) authorise that group"
 )
 
@@ -88,6 +91,11 @@ class Sentinel:
             store, cfg.data_dir,
             SarvamClient(cfg.sarvam_api_key) if cfg.sarvam_api_key else None,
             cfg.stt_monthly_minutes, self._notify_admin, clock=clock)
+        runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if cfg.claude_auth else None
+        if runner is not None and not runner.available():
+            log.error("Claude Code is not installed or not runnable; triage is off.")
+            runner = None
+        self.triage = Triage(store, cfg.data_dir, runner, cfg.ai_daily_runs, self._notify_admin, clock=clock)
         self._backfill()
 
     def _notify_admin(self, text: str) -> None:
@@ -135,7 +143,7 @@ class Sentinel:
         """One getUpdates round. Returns number of updates processed."""
         offset = self.store.get_int("tg_offset")
         # Short poll while files are waiting, so downloads are not held up.
-        busy = self.downloader.has_work() or self.transcriber.has_work()
+        busy = self.downloader.has_work() or self.transcriber.has_work() or self.triage.has_work()
         timeout = 1 if busy else self.cfg.poll_timeout
         updates = self.api.get_updates(offset, timeout)
         for upd in updates:
@@ -227,8 +235,8 @@ class Sentinel:
             self._claim(conn, msg, user, args)
             return
         if uid is not None and uid == self.admin_id:
-            if cmd in ("status", "pause", "resume", "help", "start", "voice"):
-                self._admin_command(conn, msg["chat"]["id"], cmd)
+            if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry"):
+                self._admin_command(conn, msg["chat"]["id"], cmd, args)
             else:
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
             return
@@ -295,7 +303,7 @@ class Sentinel:
         # Unknown /something from an employee: keep it as an ordinary message.
         self._store_group_message(conn, msg, user, edited=False)
 
-    def _admin_command(self, conn, chat_id: int, cmd: str) -> None:
+    def _admin_command(self, conn, chat_id: int, cmd: str, args: str = "") -> None:
         if cmd == "pause":
             self.store.set("paused", "1", conn)
             self.store.audit("paused", self.admin_id, chat_id, None, conn)
@@ -308,6 +316,12 @@ class Sentinel:
             text = self.status_text()
         elif cmd == "voice" and chat_id == self.admin_id:
             text = self.recent_transcripts()
+        elif cmd == "tickets" and chat_id == self.admin_id:
+            text = self.ticket_list()
+        elif cmd == "ticket" and chat_id == self.admin_id:
+            text = self.ticket_detail(args)
+        elif cmd == "retry" and chat_id == self.admin_id:
+            text = self.retry_thread(conn, args)
         else:
             text = ADMIN_HELP
         self.store.enqueue(conn, "send", chat_id=chat_id, text=text)
@@ -357,6 +371,9 @@ class Sentinel:
             ready = close_quiet_threads(conn, self.cfg.thread_quiet_sec, self.clock())
             for tid in ready:
                 self.store.audit("thread_ready", chat_id=self.group_id, detail={"thread": tid}, conn=conn)
+        # Understand one ready draft per cycle, once its voice notes are transcribed.
+        if not self.paused and not self.transcriber.has_work():
+            self.triage.run()
 
     # ------------------------------------------------------------------ outbox
     def flush_outbox(self) -> None:
@@ -364,7 +381,12 @@ class Sentinel:
             p = json.loads(item["params"])
             try:
                 if item["action"] == "send":
-                    self.api.send_message(p["chat_id"], p["text"], p.get("reply_to"))
+                    sent = self.api.send_message(p["chat_id"], p["text"], p.get("reply_to"))
+                    if p.get("thread_id") and isinstance(sent, dict) and sent.get("message_id"):
+                        self.store.conn.execute(
+                            "INSERT OR IGNORE INTO bot_messages(chat_id, message_id, thread_id, ticket_id, kind, sent_at) "
+                            "VALUES(?,?,?,?,?,?)", (p["chat_id"], sent["message_id"], p["thread_id"],
+                                                    p.get("ticket_id"), p.get("kind"), self.clock()))
                 elif item["action"] == "send_pin":
                     sent = self.api.send_message(p["chat_id"], p["text"])
                     try:
@@ -404,6 +426,14 @@ class Sentinel:
                    f"{used}/{self.cfg.stt_monthly_minutes} min this month")
         else:
             stt = "Voice notes transcribed: off (no Sarvam key)"
+        if self.triage.enabled:
+            k_open = c("tickets", "status='triaged'")
+            k_info = c("tickets", "status='needs_info'")
+            k_owner = c("tickets", "status='awaiting_owner'")
+            ai = (f"Claude: on · {self.triage.runs_today()}/{self.cfg.ai_daily_runs} runs today\n"
+                  f"Tickets: {k_open} open, {k_info} waiting for reply, {k_owner} need your decision")
+        else:
+            ai = "Claude: off (no token on the server)"
         return (
             f"BizDocs Sentinel v{VERSION}\n"
             f"Mode: {'⏸ paused' if self.paused else '▶️ running'} · read-only phase\n"
@@ -412,10 +442,42 @@ class Sentinel:
             f"Files saved: {files_done} ({files_wait} waiting, {files_bad} not saved)\n"
             f"Draft tickets: {t_open} collecting, {t_ready} ready\n"
             f"{stt}\n"
+            f"{ai}\n"
             f"Unsent replies: {c('outbox', 'done_at IS NULL AND gave_up=0')}\n"
             f"Last Telegram contact: {ago}\n"
             f"Uptime: {up_min} min"
         )
+
+    def ticket_list(self) -> str:
+        rows = self.store.conn.execute(
+            "SELECT code, status, priority, title, report_count FROM tickets "
+            "WHERE status NOT IN ('closed','duplicate') ORDER BY "
+            "CASE priority WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END, id DESC LIMIT 25").fetchall()
+        if not rows:
+            return "No open tickets." if self.triage.enabled else \
+                "No tickets yet. Claude is not set up on the server, so drafts are waiting."
+        icon = {"triaged": "📝", "needs_info": "❓", "awaiting_owner": "⚖️"}
+        return "\n".join(f"{icon.get(r['status'], '•')} {r['code']} {r['priority']} {r['title']}"
+                         + (f" (×{r['report_count']})" if r["report_count"] > 1 else "") for r in rows)
+
+    def ticket_detail(self, code: str) -> str:
+        t = self.store.conn.execute("SELECT * FROM tickets WHERE code=?", (code.strip().upper(),)).fetchone()
+        if not t:
+            return "Ticket not found. Use /tickets to see codes."
+        refs = ", ".join(json.loads(t["document_refs"] or "[]")) or "—"
+        return (f"{t['code']} · {t['status'].replace('_', ' ')} · {t['priority']}/{t['severity']}\n{t['title']}\n"
+                f"Area: {t['affected_area'] or '—'} · Docs: {refs}\nReporter: {t['reporter_name'] or '?'} · "
+                f"reports: {t['report_count']}\n\n{(t['summary_en'] or '')[:1500]}"
+                + (f"\n\nAsked: {t['clarification_question']}" if t["status"] == "needs_info" else ""))
+
+    def retry_thread(self, conn, arg: str) -> str:
+        try:
+            tid = int(arg.strip().lstrip("Tt"))
+        except ValueError:
+            return "Usage: /retry 12"
+        cur = conn.execute("UPDATE threads SET status='ready', ai_attempts=0, next_try_at=0, ready_at=? "
+                           "WHERE id=? AND status IN ('triage_failed','ignored')", (self.clock(), tid))
+        return f"Draft T{tid} queued again." if cur.rowcount else "That draft is not failed or ignored."
 
     def recent_transcripts(self, n: int = 3) -> str:
         rows = self.store.conn.execute(

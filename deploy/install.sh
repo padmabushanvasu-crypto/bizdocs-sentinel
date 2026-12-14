@@ -23,7 +23,7 @@ command -v apt-get >/dev/null || fail "This installer expects Ubuntu or Debian."
 say "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git python3 sqlite3 ca-certificates curl ffmpeg ufw unattended-upgrades >/dev/null
+apt-get install -y -qq git python3 sqlite3 ca-certificates curl ffmpeg gnupg ufw unattended-upgrades >/dev/null
 
 say "Turning on automatic security updates and the firewall"
 dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
@@ -81,6 +81,9 @@ umask 077
 chmod 600 "$ENV_FILE.new"
 mv "$ENV_FILE.new" "$ENV_FILE"
 unset TOKEN existing_token
+
+say "Swap file and Claude Code"
+bash "$APP_DIR/deploy/system-setup.sh"
 
 say "Installing the background service"
 install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" /etc/systemd/system/$SVC.service
