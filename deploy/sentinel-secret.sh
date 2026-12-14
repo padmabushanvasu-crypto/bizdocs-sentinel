@@ -29,7 +29,10 @@ for n in $SETTINGS; do [[ $n == "$NAME" ]] && allowed=1; done
 if [[ $is_secret -eq 1 ]]; then
   echo "Paste the value for $NAME, then press Enter."
   echo "(Nothing will show while you paste. That is normal.)"
-  read -rs VALUE </dev/tty; echo
+  read -rs VALUE </dev/tty
+  # Phones often copy a long value with line breaks in it: collect the rest of the paste too.
+  while IFS= read -rs -t 1 more </dev/tty; do VALUE+="$more"; done
+  echo
 else
   read -r -p "New value for $NAME: " VALUE </dev/tty
   [[ $VALUE =~ ^[0-9]+$ ]] || fail "Please enter a whole number."
@@ -37,6 +40,12 @@ fi
 VALUE="$(printf '%s' "$VALUE" | tr -d '[:space:]')"
 [[ -n $VALUE ]] || fail "Nothing was entered; nothing changed."
 [[ $VALUE != *\'* && $VALUE != *\"* ]] || fail "The value contains quote characters; please check it."
+if [[ $NAME == CLAUDE_CODE_OAUTH_TOKEN && $VALUE != sk-ant-oat* ]]; then
+  if [[ $VALUE == *#* ]]; then
+    fail "That is the login CODE from the browser, not the token. Paste the code into 'claude setup-token'; it then prints a token starting with sk-ant-oat. Nothing changed."
+  fi
+  fail "A Claude token starts with sk-ant-oat. Run 'claude setup-token' and copy the token it prints. Nothing changed."
+fi
 
 # ---- optional live check ----------------------------------------------------
 if [[ $NAME == SARVAM_API_KEY ]]; then
