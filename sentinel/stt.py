@@ -69,7 +69,8 @@ class SarvamClient:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
             # 429 and 5xx are temporary; 400/403 mean a bad file or key.
-            if e.code in (401, 403):
+            if e.code in (401, 403, 402):
+                # 402 = credits used up; like a bad key it is not this file's fault: keep it waiting
                 raise SttError(f"Sarvam HTTP {e.code}", retryable=True, key_problem=True) from None
             retry = e.code == 429 or e.code >= 500
             raise SttError(f"Sarvam HTTP {e.code}", retryable=retry) from None
@@ -186,8 +187,10 @@ class Transcriber:
                 key = "stt_key_warned_" + time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
                 if self.store.get(key) is None:
                     self.store.set(key, "1")
-                    self.notify_admin("⚠️ Sarvam rejected the API key. Re-enter it on the server with: "
-                                      "sentinel-secret SARVAM_API_KEY")
+                    self.notify_admin(
+                        "⚠️ Sarvam stopped accepting voice notes (" + str(e) + "). If your free credit is used up, "
+                        "top up at indus.sarvam.ai; if the key was changed, re-enter it with: "
+                        "sentinel-secret SARVAM_API_KEY. Voice notes are kept and will be transcribed afterwards.")
                 return False
             self._retry_or_fail(row, str(e), e.retryable)
             return False

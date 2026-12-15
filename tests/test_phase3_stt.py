@@ -131,12 +131,20 @@ class Phase3Stt(unittest.TestCase):
         self.bot.housekeeping()
         self.bot.flush_outbox()
         self.assertEqual(self.tr()["status"], "pending")
-        warnings = [t for c, t in self.api.sent if c == ADMIN and "rejected the API key" in t]
+        warnings = [t for c, t in self.api.sent if c == ADMIN and "stopped accepting" in t]
         self.assertEqual(len(warnings), 1)
         FakeSarvam.status = 200
         self.clock.t += 4000
         self.bot.housekeeping()
         self.assertEqual(self.tr()["status"], "done")
+
+    def test_credits_used_up_keeps_notes_and_warns(self):
+        FakeSarvam.status = 402
+        self.voice(self.short, 8)
+        self.bot.housekeeping()
+        self.bot.flush_outbox()
+        self.assertEqual(self.tr()["status"], "pending")
+        self.assertTrue(any("top up" in t for c, t in self.api.sent if c == ADMIN))
 
     def test_server_errors_retry_then_fail(self):
         FakeSarvam.status = 503
