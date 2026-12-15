@@ -21,6 +21,7 @@ from typing import Any, Callable
 from . import attachments as att
 from .config import VERSION, Config, redact
 from .db import Store
+from .investigate import Investigator, RepoMirror
 from .claude_runner import ClaudeRunner
 from .stt import SarvamClient, Transcriber
 from .triage import Triage
@@ -49,6 +50,7 @@ ADMIN_HELP = (
     "/resume – resume processing\n"
     "/voice – last 3 voice-note transcripts (private chat only)\n"
     "/tickets – open tickets · /ticket BD-0001 – details · /retry N – re-run a failed draft\n"
+    "/report BD-0001 – investigation report · /investigate BD-0001 – investigate again\n"
     "/bind – (inside the support group) authorise that group"
 )
 
@@ -96,6 +98,11 @@ class Sentinel:
             log.error("Claude Code is not installed or not runnable; triage is off.")
             runner = None
         self.triage = Triage(store, cfg.data_dir, runner, cfg.ai_daily_runs, self._notify_admin, clock=clock)
+        inv_runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if runner is not None else None
+        self.investigator = Investigator(
+            store, cfg.data_dir, inv_runner,
+            RepoMirror(cfg.data_dir / "repos" / "bizdocs-V2", cfg.repo_url, cfg.repo_branch),
+            cfg.investigations_daily, cfg.investigation_timeout_sec, self._notify_admin, clock=clock)
         self._backfill()
 
     def _notify_admin(self, text: str) -> None:
@@ -143,7 +150,8 @@ class Sentinel:
         """One getUpdates round. Returns number of updates processed."""
         offset = self.store.get_int("tg_offset")
         # Short poll while files are waiting, so downloads are not held up.
-        busy = self.downloader.has_work() or self.transcriber.has_work() or self.triage.has_work()
+        busy = (self.downloader.has_work() or self.transcriber.has_work() or self.triage.has_work()
+                or self.investigator.has_work())
         timeout = 1 if busy else self.cfg.poll_timeout
         updates = self.api.get_updates(offset, timeout)
         for upd in updates:
@@ -235,7 +243,8 @@ class Sentinel:
             self._claim(conn, msg, user, args)
             return
         if uid is not None and uid == self.admin_id:
-            if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry"):
+            if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
+                       "report", "investigate"):
                 self._admin_command(conn, msg["chat"]["id"], cmd, args)
             else:
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
@@ -322,6 +331,10 @@ class Sentinel:
             text = self.ticket_detail(args)
         elif cmd == "retry" and chat_id == self.admin_id:
             text = self.retry_thread(conn, args)
+        elif cmd == "report" and chat_id == self.admin_id:
+            text = self.investigator.last_report(args)
+        elif cmd == "investigate" and chat_id == self.admin_id:
+            text = self.investigator.requeue(args.strip()) if args.strip() else "Usage: /investigate BD-0001"
         else:
             text = ADMIN_HELP
         self.store.enqueue(conn, "send", chat_id=chat_id, text=text)
@@ -372,8 +385,12 @@ class Sentinel:
             for tid in ready:
                 self.store.audit("thread_ready", chat_id=self.group_id, detail={"thread": tid}, conn=conn)
         # Understand one ready draft per cycle, once its voice notes are transcribed.
-        if not self.paused and not self.transcriber.has_work():
+        # On a small server only one Claude process runs at a time.
+        claude_free = self.cfg.parallel_ai or not self.investigator.busy()
+        if not self.paused and not self.transcriber.has_work() and claude_free:
             self.triage.run()
+        # Investigations run in the background; finishing one is always allowed.
+        self.investigator.tick(allow_start=not self.paused and not self.triage.has_work())
 
     # ------------------------------------------------------------------ outbox
     def flush_outbox(self) -> None:
@@ -430,8 +447,13 @@ class Sentinel:
             k_open = c("tickets", "status='triaged'")
             k_info = c("tickets", "status='needs_info'")
             k_owner = c("tickets", "status='awaiting_owner'")
-            ai = (f"Claude: on · {self.triage.runs_today()}/{self.cfg.ai_daily_runs} runs today\n"
-                  f"Tickets: {k_open} open, {k_info} waiting for reply, {k_owner} need your decision")
+            k_inv = c("tickets", "status='investigated'")
+            i_q = c("investigations", "status='queued'")
+            i_run = "1 running" if self.investigator.busy() else "none running"
+            ai = (f"Claude: on · {self.triage.runs_today()}/{self.cfg.ai_daily_runs} triage, "
+                  f"{self.investigator.runs_today()}/{self.cfg.investigations_daily} investigations today\n"
+                  f"Tickets: {k_open} open, {k_inv} investigated, {k_info} waiting for reply, "
+                  f"{k_owner} need your decision\nInvestigations: {i_run}, {i_q} queued")
         else:
             ai = "Claude: off (no token on the server)"
         return (
@@ -456,7 +478,7 @@ class Sentinel:
         if not rows:
             return "No open tickets." if self.triage.enabled else \
                 "No tickets yet. Claude is not set up on the server, so drafts are waiting."
-        icon = {"triaged": "📝", "needs_info": "❓", "awaiting_owner": "⚖️"}
+        icon = {"triaged": "📝", "needs_info": "❓", "awaiting_owner": "⚖️", "investigated": "🔎"}
         return "\n".join(f"{icon.get(r['status'], '•')} {r['code']} {r['priority']} {r['title']}"
                          + (f" (×{r['report_count']})" if r["report_count"] > 1 else "") for r in rows)
 

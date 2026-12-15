@@ -15,7 +15,8 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 2 | Download photos/voice/documents, group related messages into draft tickets | ✅ built (41 tests total) |
 | 3a | Voice notes → text with Sarvam (Tamil / Tanglish / English) | ✅ built (50 tests total) |
 | 3b–4 | Claude reads each draft (text, transcripts, screenshots) → ticket BD-0001, type, priority, duplicates, clarification questions | ✅ built (66 tests total) |
-| 5 | Read-only investigation of the BizDocs code | next |
+| 5 | Read-only investigation of the BizDocs code → private report | ✅ built (77 tests total) |
+| 6 | Fixes in isolated worktrees (needs owner's go + 4 GB server) | next |
 | 4 | Ticket database, classification, duplicates | |
 | 5 | Read-only BizDocs investigation | |
 | 6 | Fixes in isolated worktrees (needs owner's explicit go) | |
@@ -109,6 +110,23 @@ Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
 - Limits: `SENTINEL_AI_DAILY_RUNS` (default 40). Login problems or plan limits pause
   triage for an hour and tell the owner once a day; nothing is lost.
 - Owner commands (private chat): `/tickets`, `/ticket BD-0001`, `/retry N`.
+
+## Phase 5: read-only investigation
+
+- Every logged ticket (and every "needs your decision" ticket) is investigated once.
+- A shallow copy of `bizdocs-V2` lives in `/var/lib/bizdocs-sentinel/repos/`; it is
+  refreshed before each run and its files are made read-only. Claude gets only Read,
+  Grep and Glob inside it (plus read access to that ticket's screenshots). No shell,
+  no edits, no web, no database.
+- Runs in the background so Telegram keeps working; one Claude process at a time on
+  small servers (`SENTINEL_PARALLEL_AI=1` after upgrading to 4 GB). Time limit
+  `SENTINEL_INVESTIGATION_TIMEOUT_SEC` (30 min), daily limit `SENTINEL_INVESTIGATIONS_DAILY` (10).
+- The owner gets a report: code bug / data problem / business rule / user mistake,
+  root cause, files and lines, DB objects, proposed fix and its risk, protected areas
+  touched, and one read-only SELECT to confirm. SQL is only shown if it is a single
+  SELECT that calls no functions (BizDocs `rpc_*` functions change stock).
+- The exact code version (commit) investigated is recorded.
+- Owner commands: `/report BD-0001`, `/investigate BD-0001`.
 
 ## Known limitations
 

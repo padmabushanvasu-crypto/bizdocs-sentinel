@@ -62,18 +62,44 @@ class ClaudeRunner:
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         return env
 
-    def command(self, instruction: str, system: str, schema: dict) -> list[str]:
-        return [
+    def command(self, instruction: str, system: str, schema: dict, allowed: str = "Read",
+                max_turns: int | None = None, add_dirs: tuple = ()) -> list[str]:
+        cmd = [
             self.binary, "-p", instruction,
             "--output-format", "json",
             "--json-schema", json.dumps(schema),
             "--model", self.model,
-            "--max-turns", str(self.max_turns),
+            "--max-turns", str(max_turns or self.max_turns),
             "--permission-mode", "dontAsk",
-            "--allowedTools", "Read",
+            "--allowedTools", allowed,
             "--disallowedTools", BLOCKED_TOOLS,
             "--append-system-prompt", system,
         ]
+        for d in add_dirs:
+            cmd += ["--add-dir", str(d)]
+        return cmd
+
+    @staticmethod
+    def parse(returncode: int, stdout: str, stderr: str) -> dict:
+        out = (stdout or "").strip()
+        try:
+            data = json.loads(out.splitlines()[-1] if out else "{}")
+        except ValueError:
+            data = {}
+        low = (str(data.get("result") or "") + " " + (stderr or "")[-500:]).lower()
+        if returncode != 0 or data.get("is_error"):
+            if any(h in low for h in AUTH_HINTS):
+                raise ClaudeError("Claude login problem", auth=True)
+            if "usage limit" in low or "rate limit" in low or "limit reached" in low:
+                raise ClaudeError("Claude plan usage limit reached", limit=True)
+            if "max turns" in low or data.get("subtype") == "error_max_turns":
+                raise ClaudeError("Claude ran out of steps before finishing")
+            raise ClaudeError(f"Claude run failed (exit {returncode})")
+        so = data.get("structured_output")
+        if not isinstance(so, dict):
+            raise ClaudeError("Claude returned no structured answer")
+        return {"output": so, "cost_usd": data.get("total_cost_usd"), "turns": data.get("num_turns"),
+                "session_id": data.get("session_id")}
 
     def run(self, instruction: str, stdin_text: str, system: str, schema: dict, workdir: Path) -> dict:
         cmd = self.command(instruction, system, schema)
@@ -84,22 +110,24 @@ class ClaudeRunner:
             raise ClaudeError(f"Claude did not finish within {self.timeout}s") from None
         except OSError as e:
             raise ClaudeError(f"could not start Claude Code: {type(e).__name__}") from None
+        return self.parse(proc.returncode, proc.stdout, proc.stderr)
 
-        out = (proc.stdout or "").strip()
+    # ---- background runs (long investigations must not block Telegram) --------
+    def start(self, instruction: str, stdin_text: str, system: str, schema: dict, cwd: Path,
+              logdir: Path, allowed: str, max_turns: int, add_dirs: tuple = ()) -> subprocess.Popen:
+        cmd = self.command(instruction, system, schema, allowed=allowed, max_turns=max_turns, add_dirs=add_dirs)
+        logdir.mkdir(parents=True, exist_ok=True)
+        (logdir / "stdin.txt").write_text(stdin_text)
         try:
-            data = json.loads(out.splitlines()[-1] if out else "{}")
-        except ValueError:
-            data = {}
-        result_text = str(data.get("result") or "") + " " + (proc.stderr or "")[-500:]
-        low = result_text.lower()
-        if proc.returncode != 0 or data.get("is_error"):
-            if any(h in low for h in AUTH_HINTS):
-                raise ClaudeError("Claude login problem", auth=True)
-            if "usage limit" in low or "rate limit" in low or "limit reached" in low:
-                raise ClaudeError("Claude plan usage limit reached", limit=True)
-            raise ClaudeError(f"Claude run failed (exit {proc.returncode})")
-        so = data.get("structured_output")
-        if not isinstance(so, dict):
-            raise ClaudeError("Claude returned no structured answer")
-        return {"output": so, "cost_usd": data.get("total_cost_usd"), "turns": data.get("num_turns"),
-                "session_id": data.get("session_id")}
+            with open(logdir / "stdin.txt", "rb") as fin, open(logdir / "stdout.json", "wb") as fout, \
+                    open(logdir / "stderr.txt", "wb") as ferr:
+                # the child keeps its own copies of these files; ours are closed straight away
+                return subprocess.Popen(cmd, cwd=str(cwd), env=self._env(), stdin=fin, stdout=fout,
+                                        stderr=ferr, start_new_session=True)
+        except OSError as e:
+            raise ClaudeError(f"could not start Claude Code: {type(e).__name__}") from None
+
+    def collect(self, proc: subprocess.Popen, logdir: Path) -> dict:
+        rc = proc.wait()
+        return self.parse(rc, (logdir / "stdout.json").read_text(errors="replace"),
+                          (logdir / "stderr.txt").read_text(errors="replace"))

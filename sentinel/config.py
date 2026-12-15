@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 class ConfigError(RuntimeError):
@@ -32,6 +32,11 @@ class Config:
     claude_bin: str = "claude"
     claude_model: str = "sonnet"
     ai_daily_runs: int = 40        # max Claude triage runs per day (protects plan limits)
+    repo_url: str = "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"
+    repo_branch: str = "main"
+    investigations_daily: int = 10 # max investigations per day
+    investigation_timeout_sec: int = 1800
+    parallel_ai: bool = False      # allow triage while an investigation runs (needs >= 4 GB RAM)
 
     @property
     def db_path(self) -> Path:
@@ -64,6 +69,11 @@ class Config:
             claude_bin=env.get("SENTINEL_CLAUDE_BIN", "claude"),
             claude_model=env.get("SENTINEL_CLAUDE_MODEL", "sonnet"),
             ai_daily_runs=int(env.get("SENTINEL_AI_DAILY_RUNS", "40")),
+            repo_url=env.get("SENTINEL_REPO_URL", "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"),
+            repo_branch=env.get("SENTINEL_REPO_BRANCH", "main"),
+            investigations_daily=int(env.get("SENTINEL_INVESTIGATIONS_DAILY", "10")),
+            investigation_timeout_sec=int(env.get("SENTINEL_INVESTIGATION_TIMEOUT_SEC", "1800")),
+            parallel_ai=env.get("SENTINEL_PARALLEL_AI", "0") == "1",
         )
 
 

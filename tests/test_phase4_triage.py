@@ -50,6 +50,7 @@ class Phase4(unittest.TestCase):
         self.assertTrue(self.bot.triage.enabled)
         # only allow-listed variables reach Claude, so hand the fake its folder explicitly
         self.bot.triage.runner.extra_env = {"FAKE_CLAUDE_DIR": str(self.fake_dir)}
+        self.bot.investigator.runner = None  # investigations are covered in test_phase5
         self.bot.connect()
         for u in (upd(message=msg(ADMIN, ADMIN, f"/claim {CODE}")), upd(message=msg(GROUP, ADMIN, "/bind"))):
             self.bot.process_update(u)
