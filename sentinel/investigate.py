@@ -400,12 +400,12 @@ class Investigator:
             f"🔎 {t['code']} investigation · {label} · confidence {rep['confidence']:.0%}",
             f"{t['title']}",
             f"Code version: {(sha or '?')[:7]}",
-            f"\nRoot cause:\n{rep['root_cause'][:2500]}",
+            f"\nRoot cause:\n{rep['root_cause']}",
             f"\nFiles:\n{files}",
         ]
         if rep["db_objects"]:
             parts.append("DB objects: " + ", ".join(rep["db_objects"][:10]))
-        parts.append(f"\nProposed fix ({rep['fix_layer']}, risk {rep['fix_risk']}):\n{rep['proposed_fix'][:1500]}")
+        parts.append(f"\nProposed fix ({rep['fix_layer']}, risk {rep['fix_risk']}):\n{rep['proposed_fix']}")
         if rep["protected_areas"]:
             parts.append("🛡 Touches: " + ", ".join(a.replace('_', ' ') for a in rep["protected_areas"]))
         if rep["db_check_sql"]:

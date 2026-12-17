@@ -228,15 +228,19 @@ class Phase5(unittest.TestCase):
         self.assertFalse(any("investigation" in t for c, t in self.api.sent if c == EMPLOYEE))
 
     def test_long_report_split_not_truncated(self):
-        long_cause = " ".join(f"Sentence number {i} about the GRN picker." for i in range(150))
-        (self.fake_dir / "inv_answer.json").write_text(json.dumps(inv_answer(root_cause=long_cause)))
+        long_cause = " ".join(f"Sentence number {i} about the GRN picker." for i in range(70))
+        long_fix = " ".join(f"Fix step {i} keeps history intact." for i in range(80))
+        (self.fake_dir / "inv_answer.json").write_text(json.dumps(inv_answer(root_cause=long_cause,
+                                                                             proposed_fix=long_fix)))
         self.report_ticket()
         self.wait_done()
-        parts = [m for m in self.admin() if "Sentence number" in m or "No changes were made" in m]
+        parts = [m for m in self.admin() if "Sentence number" in m or "Fix step" in m or "No changes were made" in m]
         self.assertGreaterEqual(len(parts), 2)
         self.assertTrue(all(len(m) <= 3900 for m in parts))
         joined = " ".join(parts)
         self.assertIn("Sentence number 0 ", joined)
+        self.assertIn("Sentence number 69 about", joined)  # nothing cut off
+        self.assertIn("Fix step 79 keeps", joined)
         self.assertIn("No changes were made", parts[-1])
         self.assertIn(f"(1/{len(parts)})", parts[0])
 
