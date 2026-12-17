@@ -107,6 +107,30 @@ def safe_sql(sql: str) -> str:
     return body[:1500]
 
 
+def split_message(text: str, limit: int = 3800) -> list[str]:
+    """Split a long report into Telegram-sized messages at line breaks (never mid-sentence if avoidable)."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:  # a single huge line: cut at the last sentence end that fits
+            cut = max(line.rfind(". ", 0, limit), line.rfind(" ", 0, limit))
+            cut = cut + 1 if cut > 0 else limit
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:cut].rstrip())
+            line = line[cut:].lstrip()
+        if len(cur) + len(line) + 1 > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    if len(chunks) > 1:
+        chunks = [f"{c}\n({i}/{len(chunks)})" for i, c in enumerate(chunks, 1)]
+    return chunks
+
+
 class RepoMirror:
     def __init__(self, path: Path, url: str, branch: str = "main"):
         self.path = Path(path)
@@ -356,7 +380,8 @@ class Investigator:
 
         admin = self.store.get_int("admin_user_id")
         if admin:
-            self.store.enqueue(conn, "send", chat_id=admin, text=self.report_text(t, row["repo_sha"], rep)[:3900])
+            for chunk in split_message(self.report_text(t, row["repo_sha"], rep)):
+                self.store.enqueue(conn, "send", chat_id=admin, text=chunk)
         first = conn.execute("SELECT message_id FROM messages WHERE thread_id=? ORDER BY sent_at, id LIMIT 1",
                              (t["thread_id"],)).fetchone()
         if first:
@@ -375,18 +400,18 @@ class Investigator:
             f"🔎 {t['code']} investigation · {label} · confidence {rep['confidence']:.0%}",
             f"{t['title']}",
             f"Code version: {(sha or '?')[:7]}",
-            f"\nRoot cause:\n{rep['root_cause'][:900]}",
+            f"\nRoot cause:\n{rep['root_cause'][:2500]}",
             f"\nFiles:\n{files}",
         ]
         if rep["db_objects"]:
             parts.append("DB objects: " + ", ".join(rep["db_objects"][:10]))
-        parts.append(f"\nProposed fix ({rep['fix_layer']}, risk {rep['fix_risk']}):\n{rep['proposed_fix'][:700]}")
+        parts.append(f"\nProposed fix ({rep['fix_layer']}, risk {rep['fix_risk']}):\n{rep['proposed_fix'][:1500]}")
         if rep["protected_areas"]:
             parts.append("🛡 Touches: " + ", ".join(a.replace('_', ' ') for a in rep["protected_areas"]))
         if rep["db_check_sql"]:
-            parts.append(f"\nRead-only check you can run:\n{rep['db_check_sql'][:600]}")
+            parts.append(f"\nRead-only check you can run:\n{rep['db_check_sql'][:1500]}")
         if rep["questions_for_owner"]:
-            parts.append(f"\nQuestions for you:\n{rep['questions_for_owner'][:500]}")
+            parts.append(f"\nQuestions for you:\n{rep['questions_for_owner'][:1500]}")
         if rep["injection_detected"]:
             parts.append("\n🛡 The ticket contained instructions aimed at the bot; ignored.")
         parts.append("\nNo changes were made. Fixing starts only after you enable it.")
@@ -401,4 +426,4 @@ class Investigator:
         if r["status"] != "done":
             return f"{r['code']}: investigation {r['status']}" + (f" ({r['error']})" if r["error"] else "")
         t = self.store.conn.execute("SELECT * FROM tickets WHERE id=?", (r["ticket_id"],)).fetchone()
-        return self.report_text(t, r["repo_sha"], json.loads(r["result_json"]))[:3900]
+        return self.report_text(t, r["repo_sha"], json.loads(r["result_json"]))

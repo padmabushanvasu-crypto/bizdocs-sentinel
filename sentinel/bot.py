@@ -332,7 +332,11 @@ class Sentinel:
         elif cmd == "retry" and chat_id == self.admin_id:
             text = self.retry_thread(conn, args)
         elif cmd == "report" and chat_id == self.admin_id:
-            text = self.investigator.last_report(args)
+            from .investigate import split_message
+            parts = split_message(self.investigator.last_report(args))
+            for extra in parts[:-1]:
+                self.store.enqueue(conn, "send", chat_id=chat_id, text=extra)
+            text = parts[-1]
         elif cmd == "investigate" and chat_id == self.admin_id:
             text = self.investigator.requeue(args.strip()) if args.strip() else "Usage: /investigate BD-0001"
         else:

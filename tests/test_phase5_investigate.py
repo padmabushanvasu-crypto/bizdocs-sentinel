@@ -227,6 +227,19 @@ class Phase5(unittest.TestCase):
         self.assertTrue(any("queued for investigation" in m for m in self.admin()))
         self.assertFalse(any("investigation" in t for c, t in self.api.sent if c == EMPLOYEE))
 
+    def test_long_report_split_not_truncated(self):
+        long_cause = " ".join(f"Sentence number {i} about the GRN picker." for i in range(150))
+        (self.fake_dir / "inv_answer.json").write_text(json.dumps(inv_answer(root_cause=long_cause)))
+        self.report_ticket()
+        self.wait_done()
+        parts = [m for m in self.admin() if "Sentence number" in m or "No changes were made" in m]
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertTrue(all(len(m) <= 3900 for m in parts))
+        joined = " ".join(parts)
+        self.assertIn("Sentence number 0 ", joined)
+        self.assertIn("No changes were made", parts[-1])
+        self.assertIn(f"(1/{len(parts)})", parts[0])
+
     def test_business_change_investigated_status_kept(self):
         (self.fake_dir / "answer.json").write_text(json.dumps(answer(defect_or_change="business_change")))
         self.report_ticket()
