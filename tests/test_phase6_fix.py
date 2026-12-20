@@ -83,7 +83,7 @@ class Phase6(unittest.TestCase):
             repo_url=str(self.origin), investigations_daily=5, investigation_timeout_sec=60,
             github_token="ghp_secret_test", fix_min_ram_mb=0, fix_full_build="never",
             fix_install_cmd=(sys.executable, "-c", "pass"), fix_test_cmd=(sys.executable, "check_tests.py"),
-            fix_typecheck_cmd=(sys.executable, "check_types.py"), fix_build_cmd=())
+            fix_typecheck_cmd=(sys.executable, "check_types.py"), fix_build_cmd=(), fix_checks="local")
         self.cfg.data_dir.mkdir()
         self.store = Store(self.cfg.db_path)
         self.api = FilesAPI()
@@ -287,18 +287,22 @@ class Phase6(unittest.TestCase):
         cfg = Config(**{**self.cfg.__dict__, "fix_min_ram_mb": 10**9})
         self.make_bot(cfg)
         self.say("/fix BD-0001")
-        self.assertIn("Rescale", self.admin()[-1])
+        self.assertIn("Local fix checks need about 4 GB", self.admin()[-1])
         self.assertEqual(self.store.count("fixes"), 0)
         self.say("/status")
         self.assertIn("fixes off (needs", self.admin()[-1])
 
-    def test_no_token_for_github_url_is_local_only(self):
-        cfg = Config(**{**self.cfg.__dict__, "github_token": "",
+    def test_no_token_for_github_url(self):
+        cfg = Config(**{**self.cfg.__dict__, "github_token": "", "fix_checks": "auto",
                         "repo_url": "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"})
         job = FixJob({"branch": "sentinel/bd-0001-f1", "work_dir": str(self.cfg.data_dir / "w"), "code": "BD-0001"},
                      None, cfg, self.cfg.data_dir)
         self.assertFalse(job.push())  # nothing attempted without a token
         self.make_bot(cfg)
+        self.say("/status")
+        self.assertIn("fixes off (needs GITHUB_TOKEN)", self.admin()[-1])
+        local = Config(**{**cfg.__dict__, "fix_checks": "local"})
+        self.make_bot(local)
         self.say("/status")
         self.assertIn("local only", self.admin()[-1])
 
@@ -321,7 +325,7 @@ class Phase6(unittest.TestCase):
         self.assertIn("F1 change", self.admin()[-1])
         self.say("/status")
         st = self.admin()[-1]
-        self.assertIn("v0.6.0", st)
+        self.assertIn("v0.6.1", st)
         self.assertIn("1 fix ready", st)
         self.assertIn("Fixes: none running, 0 queued", st)
         self.assertIn("fixes on /fix", st)

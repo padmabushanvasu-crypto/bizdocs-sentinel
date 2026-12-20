@@ -21,6 +21,7 @@ Safety design
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import os
@@ -29,6 +30,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -342,23 +346,44 @@ class FixJob:
                               timeout=self._left(self.cfg.fix_claude_timeout_sec))
         return res["output"]
 
-    def push(self) -> bool:
+    def _push_env(self) -> dict | None:
+        """Credentials for pushing, through the environment (not argv, not the remote URL)."""
+        if not self.cfg.repo_url.startswith("https://github.com/"):
+            return {}
+        token = self.cfg.github_token
+        if not token:
+            return None
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
+
+    def _safe_branch(self) -> str:
         branch = self.spec["branch"]
         if not branch.startswith("sentinel/") or branch in ("main", "master", self.cfg.repo_branch):
             raise RuntimeError("refusing to push to a protected branch")
-        url = self.cfg.repo_url
-        extra = {}
-        if url.startswith("https://github.com/"):
-            token = self.cfg.github_token
-            if not token:
-                return False
-            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-            # Passed in the environment, not on the command line or in the remote URL.
-            extra = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-                     "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
-        self._git("-C", str(self.tree), "push", "--no-verify", url, f"HEAD:refs/heads/{branch}",
-                  env_extra=extra, timeout=600)
+        return branch
+
+    def push(self, force: bool = False) -> bool:
+        branch = self._safe_branch()
+        extra = self._push_env()
+        if extra is None:
+            return False
+        # A leftover sentinel branch with the same name (from a crashed run) may be replaced.
+        ref = f"{'+' if force else ''}HEAD:refs/heads/{branch}"
+        self._git("-C", str(self.tree), "push", "--no-verify", self.cfg.repo_url, ref, env_extra=extra,
+                  timeout=600)
         return True
+
+    def delete_branch(self) -> None:
+        """Remove a pushed sentinel/* branch whose checks failed. Best effort."""
+        try:
+            branch = self._safe_branch()
+            extra = self._push_env()
+            if extra is not None:
+                self._git("-C", str(self.tree), "push", "--no-verify", self.cfg.repo_url,
+                          f":refs/heads/{branch}", env_extra=extra, timeout=300)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            log.warning("could not delete branch %s", self.spec.get("branch"))
 
     def cleanup(self) -> None:
         try:
@@ -371,50 +396,86 @@ class FixJob:
         shutil.rmtree(self.work, ignore_errors=True)
 
     # ------------------------------------------------------------ main
-    def run(self) -> dict:
-        r = {"status": "failed", "branch": self.spec["branch"], "pushed": False}
-        try:
-            node = shutil.which("node")
-            if self.cfg.fix_install_cmd and self.cfg.fix_install_cmd[0] == "npm" and not node:
+    def checks_mode(self) -> str:
+        return checks_mode(self.cfg)
+
+    def _node_ok(self) -> None:
+        node = shutil.which("node")
+        if self.cfg.fix_install_cmd and self.cfg.fix_install_cmd[0] == "npm":
+            if not node:
                 raise RuntimeError("Node.js is not installed on the server (run sentinel-update)")
-            if node and self.cfg.fix_install_cmd and self.cfg.fix_install_cmd[0] == "npm":
-                ver = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=30).stdout
-                m = re.match(r"v(\d+)", ver.strip())
-                if m and int(m.group(1)) < 20:
-                    raise RuntimeError(f"Node.js {ver.strip()} is too old for BizDocs (needs 20 or newer)")
+            ver = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=30).stdout
+            m = re.match(r"v(\d+)", ver.strip())
+            if m and int(m.group(1)) < 20:
+                raise RuntimeError(f"Node.js {ver.strip()} is too old for BizDocs (needs 20 or newer)")
+
+    def _commit(self, rnd: int, out: dict) -> str:
+        msg = f"{self.spec['code']}: {str(out.get('summary') or 'fix')[:60]}" + (" (round 2)" if rnd == 2 else "")
+        body = (f"{self.spec['code']} — {self.spec['title']}\n\nPrepared by BizDocs Sentinel from "
+                f"investigation #{self.spec['investigation_id']}. Not approved; do not merge without the "
+                f"owner's approval.")
+        self._git("-C", str(self.tree), "commit", "-q", "--no-verify", "-m", msg, "-m", body)
+        return self._git("-C", str(self.tree), "rev-parse", "HEAD")
+
+    @staticmethod
+    def _summary(now: dict, build_default: str) -> dict:
+        return {"tests_passed": now["tests"]["passed"], "tests_failed": now["tests"]["failed"],
+                "type_errors": now.get("types", {}).get("count"),
+                "build": ("passed" if now["build"]["rc"] == 0 else "failed") if "build" in now else build_default}
+
+    def run(self) -> dict:
+        r = {"status": "failed", "branch": self.spec["branch"], "pushed": False, "mode": self.checks_mode()}
+        github = r["mode"] == "github"
+        try:
+            if github:
+                ci = GithubCI(self.cfg, self._note, self._left)
+                ci.check_token()
+            else:
+                self._node_ok()
             self._note("preparing worktree")
             r["base_sha"] = self.prepare()
-            self._note("installing packages")
-            self.install()
-            self._note("baseline checks on main")
-            base = self.baseline(r["base_sha"])
-            r["baseline"] = {"tests_passed": base.get("tests", {}).get("passed"),
-                             "tests_failed": base.get("tests", {}).get("failed"),
-                             "type_errors": base.get("types", {}).get("count")}
+            base = None
+            if not github:
+                self._note("installing packages")
+                self.install()
+                self._note("baseline checks on main")
+                base = self.baseline(r["base_sha"])
             stdin = self.spec["case"]
-            out, problems, files, diff = None, [], [], ""
+            out, problems, files, diff, retry_text = None, [], [], "", ""
             for rnd in (1, 2):
                 self._note(f"Claude round {rnd}")
                 if rnd == 1:
                     out = self.claude(INSTRUCTION, stdin, self.cfg.fix_max_turns)
                 else:
                     out = self.claude(RETRY_INSTRUCTION, retry_text, max(20, self.cfg.fix_max_turns // 2))
-                files, guard, diff = self.stage()
-                if out.get("cannot_fix") or not files:
-                    r.update(status="no_fix", output=out, files=files, rounds=rnd)
+                new_files, guard, new_diff = self.stage()
+                if rnd == 1 and (out.get("cannot_fix") or not new_files):
+                    r.update(status="no_fix", output=out, files=new_files, rounds=rnd)
                     return r
                 if guard:
-                    r.update(status="rejected", output=out, files=files, problems=guard, rounds=rnd,
-                             diff=diff[:20000])
+                    r.update(status="rejected", output=out, files=new_files, problems=guard, rounds=rnd,
+                             diff=new_diff[:20000])
                     return r
-                self._note("running checks")
-                now = self.checks()
-                self.tidy()
+                if rnd == 2 and not new_files:
+                    break  # Claude changed nothing more; the earlier problems stand
+                if github:
+                    if new_files:
+                        r["head_sha"] = self._commit(rnd, out)
+                    self._note("pushing branch for GitHub checks")
+                    self.push(force=rnd == 1)
+                    r["pushed"] = True
+                    base, now, r["run_url"] = ci.wait(r["head_sha"])
+                    files, diff = self.branch_change(r["base_sha"])
+                else:
+                    files, diff = new_files, new_diff
+                    self._note("running checks")
+                    now = self.checks()
+                    self.tidy()
+                r["baseline"] = {"tests_passed": base.get("tests", {}).get("passed"),
+                                 "tests_failed": base.get("tests", {}).get("failed"),
+                                 "type_errors": base.get("types", {}).get("count")}
                 problems = self.compare(base, now)
-                r["checks"] = {"tests_passed": now["tests"]["passed"], "tests_failed": now["tests"]["failed"],
-                               "type_errors": now.get("types", {}).get("count"),
-                               "build": ("passed" if now["build"]["rc"] == 0 else "failed") if "build" in now
-                               else "vercel"}
+                r["checks"] = self._summary(now, "passed" if github else "vercel")
                 if not problems:
                     break
                 retry_text = "\n".join([
@@ -422,30 +483,166 @@ class FixJob:
                     "Sentinel's checks found: " + "; ".join(problems),
                     "Test output (end):", now["tests"]["tail"][-3000:],
                     "Type check output (end):", now.get("types", {}).get("tail", "")[-3000:],
+                    "Build output (end):", now.get("build", {}).get("tail", "")[-1500:]
+                    if now.get("build", {}).get("rc") else "",
                     "</verification_output>"])
             r.update(output=out, files=files, diff=diff[:20000], rounds=rnd)
             if problems:
                 r.update(status="checks_failed", problems=problems)
+                if github and r["pushed"]:
+                    self.delete_branch()
+                    r["pushed"] = False
                 return r
-            msg = f"{self.spec['code']}: {str(out.get('summary') or 'fix')[:60]}"
-            body = (f"{self.spec['code']} — {self.spec['title']}\n\nPrepared by BizDocs Sentinel from "
-                    f"investigation #{self.spec['investigation_id']}. Not approved; do not merge without the "
-                    f"owner's approval.")
-            self._git("-C", str(self.tree), "commit", "-q", "--no-verify", "-m", msg, "-m", body)
-            r["head_sha"] = self._git("-C", str(self.tree), "rev-parse", "HEAD")
-            self._note("pushing branch")
-            r["pushed"] = self.push()
+            if not github:
+                r["head_sha"] = self._commit(1, out)
+                self._note("pushing branch")
+                r["pushed"] = self.push()
             r["status"] = "ready"
             return r
         except ClaudeError as e:
             r.update(error=str(e), claude_auth=e.auth, claude_limit=e.limit)
+            if github and r.get("pushed"):
+                self.delete_branch()
             return r
-        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
-            r["error"] = str(e)[:500] if isinstance(e, RuntimeError) else f"{type(e).__name__}"
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as e:
+            r["error"] = str(e)[:500] if isinstance(e, (RuntimeError, ValueError)) else f"{type(e).__name__}"
+            if github and r.get("pushed"):
+                self.delete_branch()
             return r
         finally:
             r["log"] = self.log_lines[-20:]
             self.cleanup()
+
+    def branch_change(self, base_sha: str) -> tuple[list[dict], str]:
+        """All changes on the branch (both rounds) compared with main."""
+        raw = self._git("-C", str(self.tree), "diff", "--raw", "-M", base_sha, "HEAD")
+        num = self._git("-C", str(self.tree), "diff", "--numstat", "-M", base_sha, "HEAD")
+        files, _ = guard_changes(raw, num)
+        return files, self._git("-C", str(self.tree), "diff", "-M", base_sha, "HEAD")
+
+
+def checks_mode(cfg) -> str:
+    mode = cfg.fix_checks
+    if mode in ("github", "local"):
+        return mode
+    return "github" if (cfg.github_repo or github_slug(cfg.repo_url)) else "local"
+
+
+def parse_ci_files(files: dict[str, str]) -> tuple[dict, dict]:
+    """Turn the workflow's raw outputs into (baseline, change) results like FixJob.checks()."""
+    def rc(name):
+        v = (files.get(f"{name}.rc") or "").strip()
+        return int(v) if v.lstrip("-").isdigit() else None
+
+    def part(prefix):
+        out = {}
+        if f"{prefix}tests.txt" in files:
+            p, f = test_counts(files[f"{prefix}tests.txt"])
+            out["tests"] = {"rc": rc(f"{prefix}tests"), "passed": p, "failed": f,
+                            "tail": files[f"{prefix}tests.txt"].strip()[-4000:]}
+        if f"{prefix}types.txt" in files:
+            errs = tsc_errors(files[f"{prefix}types.txt"])
+            out["types"] = {"rc": rc(f"{prefix}types"), "errors": [list(k) + [n] for k, n in errs.items()],
+                            "count": sum(errs.values()), "tail": files[f"{prefix}types.txt"].strip()[-4000:]}
+        if f"{prefix}build.txt" in files:
+            out["build"] = {"rc": rc(f"{prefix}build"), "tail": files[f"{prefix}build.txt"].strip()[-3000:]}
+        return out
+
+    now, base = part(""), part("base_")
+    if "tests" not in now:
+        raise ValueError("the GitHub checks produced no test results")
+    base.setdefault("build", {"rc": 0})
+    return base, now
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class GithubCI:
+    """Waits for the 'Sentinel checks' workflow run of a pushed commit and reads its results artifact.
+    The token is sent only to the GitHub API, never to the artifact download host."""
+
+    def __init__(self, cfg, note, left):
+        self.cfg = cfg
+        self.note = note
+        self.left = left
+        self.slug = cfg.github_repo or github_slug(cfg.repo_url)
+        self.api = cfg.github_api.rstrip("/")
+        self.opener = urllib.request.build_opener(_NoRedirect)
+
+    def check_token(self) -> None:
+        if not self.cfg.github_token:
+            raise RuntimeError("no GitHub token (sentinel-secret GITHUB_TOKEN)")
+
+    def _get(self, path: str, raw: bool = False):
+        req = urllib.request.Request(self.api + path, headers={
+            "Authorization": f"Bearer {self.cfg.github_token}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "bizdocs-sentinel"})
+        try:
+            with self.opener.open(req, timeout=60) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as e:
+            e.close()
+            if raw and e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                return e.headers["Location"]
+            if e.code in (401, 403):
+                raise RuntimeError(f"GitHub refused the token (HTTP {e.code}); check GITHUB_TOKEN") from None
+            raise RuntimeError(f"GitHub API error HTTP {e.code} on {path.split('?')[0]}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise RuntimeError(f"cannot reach GitHub ({type(e).__name__})") from None
+        return body if raw else json.loads(body)
+
+    def _download(self, url: str) -> bytes:
+        # No Authorization header here: the link is pre-signed and points away from api.github.com.
+        req = urllib.request.Request(url, headers={"User-Agent": "bizdocs-sentinel"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return resp.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise RuntimeError(f"could not download the check results ({type(e).__name__})") from None
+
+    def find_run(self, sha: str) -> dict:
+        started = time.time()
+        while True:
+            runs = self._get(f"/repos/{self.slug}/actions/runs?head_sha={sha}&per_page=30").get("workflow_runs", [])
+            mine = [w for w in runs if str(w.get("path", "")).endswith(self.cfg.github_workflow)]
+            if mine:
+                return max(mine, key=lambda w: w.get("id", 0))
+            if time.time() - started > self.cfg.fix_ci_start_timeout_sec:
+                raise RuntimeError(f"GitHub did not start the checks for {sha[:7]}. Is "
+                                   f".github/workflows/{self.cfg.github_workflow} on main?")
+            time.sleep(min(self.cfg.fix_ci_poll_sec, self.left(self.cfg.fix_ci_poll_sec)))
+
+    def wait(self, sha: str) -> tuple[dict, dict, str]:
+        self.note(f"waiting for GitHub checks on {sha[:7]}")
+        run = self.find_run(sha)
+        rid, url = run["id"], run.get("html_url", "")
+        started = time.time()
+        while run.get("status") != "completed":
+            if time.time() - started > self.cfg.fix_ci_timeout_sec:
+                raise RuntimeError(f"GitHub checks took longer than {self.cfg.fix_ci_timeout_sec // 60} min: {url}")
+            time.sleep(min(self.cfg.fix_ci_poll_sec, self.left(self.cfg.fix_ci_poll_sec)))
+            run = self._get(f"/repos/{self.slug}/actions/runs/{rid}")
+        arts = self._get(f"/repos/{self.slug}/actions/runs/{rid}/artifacts").get("artifacts", [])
+        art = next((a for a in arts if a.get("name") == "sentinel-results" and not a.get("expired")), None)
+        if art is None:
+            raise RuntimeError(f"the GitHub checks finished ({run.get('conclusion')}) without results: {url}")
+        loc = self._get(f"/repos/{self.slug}/actions/artifacts/{art['id']}/zip", raw=True)
+        data = self._download(loc) if isinstance(loc, str) else loc
+        files = {}
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for name in z.namelist():
+                    info = z.getinfo(name)
+                    if info.file_size > 5_000_000 or name.endswith("/"):
+                        continue
+                    files[Path(name).name] = z.read(name).decode("utf-8", "replace")
+        except zipfile.BadZipFile:
+            raise RuntimeError("the check results from GitHub were not readable") from None
+        base, now = parse_ci_files(files)
+        return base, now, url
 
 
 class Fixer:
@@ -468,8 +665,16 @@ class Fixer:
     def enabled(self) -> bool:
         return self.runner is not None
 
+    @property
+    def github(self) -> bool:
+        return checks_mode(self.cfg) == "github"
+
     def ram_ok(self) -> bool:
-        return self.cfg.fix_min_ram_mb <= 0 or mem_total_mb() >= self.cfg.fix_min_ram_mb
+        """Local checks need ~4 GB; with GitHub checks the server only runs Claude."""
+        return self.github or self.cfg.fix_min_ram_mb <= 0 or mem_total_mb() >= self.cfg.fix_min_ram_mb
+
+    def ready(self) -> bool:
+        return self.enabled and self.ram_ok() and (not self.github or bool(self.cfg.github_token))
 
     def busy(self) -> bool:
         return self.thread is not None
@@ -483,6 +688,10 @@ class Fixer:
     def mode_text(self) -> str:
         if not self.enabled:
             return "fixes off (Claude not set up)"
+        if self.github:
+            if not self.cfg.github_token:
+                return "fixes off (needs GITHUB_TOKEN)"
+            return "fixes on /fix · tested free on GitHub · sentinel/* branches only"
         if not self.ram_ok():
             return f"fixes off (needs {self.cfg.fix_min_ram_mb // 1000 + 1} GB RAM)"
         if github_slug(self.cfg.repo_url) and not self.cfg.github_token:
@@ -497,9 +706,12 @@ class Fixer:
             return "Usage: /fix BD-0001 [note for Claude]"
         if not self.enabled:
             return "Fixing needs Claude on the server (CLAUDE_CODE_OAUTH_TOKEN)."
+        if self.github and not self.cfg.github_token:
+            return ("Fixes are tested on GitHub and need a GitHub token first: "
+                    "in Termius run sentinel-secret GITHUB_TOKEN")
         if not self.ram_ok():
-            return (f"This server has {mem_total_mb()} MB RAM. Fixing needs about 4 GB: "
-                    "Hetzner → server → Rescale (CPU and RAM only), then try again.")
+            return (f"This server has {mem_total_mb()} MB RAM. Local fix checks need about 4 GB "
+                    "(or use GitHub checks).")
         t = conn.execute("SELECT * FROM tickets WHERE code=?", (code,)).fetchone()
         if not t:
             return "Ticket not found. Use /tickets to see codes."
@@ -528,8 +740,9 @@ class Fixer:
                     "Claude may decide no code change is right.")
         if rep.get("fix_layer") == "database":
             warn += "\n⚠️ The fix looks database-side: expect SQL for you to review, not a code change."
-        return (f"🛠 {code} queued for fixing (job F{fid}). It runs in the background: worktree, tests and "
-                f"type check take 10–30 min.{warn}\nNothing is merged; you will get a branch to review.")
+        where = "GitHub runs the tests, type check and build" if self.github else "tests and type check run here"
+        return (f"🛠 {code} queued for fixing (job F{fid}). It runs in the background ({where}); "
+                f"usually 10–30 min.{warn}\nNothing is merged; you will get a branch to review.")
 
     def list_text(self) -> str:
         rows = self.store.conn.execute(
@@ -565,7 +778,7 @@ class Fixer:
                 self.current, None, None
             self._apply(fid, res)
             return
-        if not allow_start or float(self.store.get("ai_paused_until", "0")) > self.clock() or not self.ram_ok():
+        if not allow_start or float(self.store.get("ai_paused_until", "0")) > self.clock() or not self.ready():
             return
         row = self.store.conn.execute(
             "SELECT f.*, t.code, t.title FROM fixes f JOIN tickets t ON t.id=f.ticket_id "
@@ -643,7 +856,7 @@ class Fixer:
             "injection_detected": bool(out.get("injection_detected")),
         }
         result = {k: res.get(k) for k in ("status", "branch", "pushed", "base_sha", "head_sha", "files", "problems",
-                                          "checks", "baseline", "rounds", "error", "log")}
+                                          "checks", "baseline", "rounds", "error", "log", "mode", "run_url")}
         result["claude"] = clean
         with self.store.tx() as conn:
             conn.execute("UPDATE fixes SET status=?, base_sha=?, head_sha=?, pushed=?, result_json=?, diff=?, "
@@ -707,7 +920,10 @@ class Fixer:
                      if ch.get("type_errors") is not None else "type check skipped")
             build = {"passed": "build passed", "failed": "build FAILED",
                      "vercel": "full build: check the Vercel preview of the branch"}.get(ch.get("build"), "")
-            parts.append(f"\nChecks: {tests} · {types} · {build}" + (" · test added" if c["test_added"] else ""))
+            parts.append(f"\nChecks: {tests} · {types} · {build}" + (" · test added" if c["test_added"] else "")
+                         + (" (on GitHub)" if res.get("mode") == "github" else ""))
+            if res.get("run_url"):
+                parts.append(f"Check run: {res['run_url']}")
         if st == "ready":
             slug = github_slug(self.cfg.repo_url)
             if res.get("pushed") and slug:

@@ -1,0 +1,61 @@
+# BizDocs Sentinel — free checks for fix branches.
+# Copy to bizdocs-V2 as .github/workflows/sentinel-checks.yml (on main).
+# Runs only for sentinel/** branches, never for main, so it does not affect Vercel production deploys.
+# Sentinel's safety guard blocks any fix from editing .github/, so a fix cannot change these checks.
+name: Sentinel checks
+
+on:
+  push:
+    branches: ['sentinel/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentinel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Tests, type check and build (fix branch and main)
+        env:
+          CI: '1'
+          NODE_OPTIONS: --max-old-space-size=6144
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/out"
+          OUT="$RUNNER_TEMP/out"
+          check() { name=$1; shift; "$@" > "$OUT/$name.txt" 2>&1; echo $? > "$OUT/$name.rc"; }
+          check tests npm test
+          check types npx --no-install tsc --noEmit -p tsconfig.app.json
+          check build npm run build
+          BASE=$(git merge-base HEAD "origin/$DEFAULT_BRANCH")
+          echo "$BASE" > "$OUT/base_sha"
+          git -c advice.detachedHead=false checkout -q "$BASE"
+          check base_tests npm test
+          check base_types npx --no-install tsc --noEmit -p tsconfig.app.json
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sentinel-results
+          path: ${{ runner.temp }}/out/
+          retention-days: 7

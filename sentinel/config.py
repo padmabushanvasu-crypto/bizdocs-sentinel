@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 
 class ConfigError(RuntimeError):
@@ -53,6 +53,13 @@ class Config:
     fix_test_cmd: tuple = ("npm", "test")
     fix_typecheck_cmd: tuple = ("npx", "--no-install", "tsc", "--noEmit", "-p", "tsconfig.app.json")
     fix_build_cmd: tuple = ("npm", "run", "build")
+    fix_checks: str = "auto"       # auto = GitHub Actions for github.com repos (free, 16 GB); local = on this server
+    github_repo: str = ""          # owner/repo; derived from repo_url when empty
+    github_api: str = "https://api.github.com"
+    github_workflow: str = "sentinel-checks.yml"
+    fix_ci_timeout_sec: int = 1800
+    fix_ci_start_timeout_sec: int = 300
+    fix_ci_poll_sec: float = 20
 
     @property
     def db_path(self) -> Path:
@@ -99,6 +106,7 @@ class Config:
             fix_min_ram_mb=int(env.get("SENTINEL_FIX_MIN_RAM_MB", "3500")),
             fix_node_heap_mb=int(env.get("SENTINEL_FIX_NODE_HEAP_MB", "2560")),
             fix_full_build=env.get("SENTINEL_FIX_FULL_BUILD", "auto"),
+            fix_checks=env.get("SENTINEL_FIX_CHECKS", "auto"),
         )
 
 
