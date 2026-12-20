@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 class ConfigError(RuntimeError):
@@ -37,6 +37,9 @@ class Config:
     investigations_daily: int = 10 # max investigations per day
     investigation_timeout_sec: int = 1800
     parallel_ai: bool = False      # allow triage while an investigation runs (needs >= 4 GB RAM)
+    sarvam_credit_inr: float = 100.0      # starting Sarvam credit (free signup grant)
+    sarvam_stt_rate_per_min: float = 0.49 # Sarvam pay-as-you-go speech-to-text, Rs/min excl. GST
+    timezone: str = "Asia/Kolkata"        # for "today" in usage figures
 
     @property
     def db_path(self) -> Path:
@@ -74,6 +77,9 @@ class Config:
             investigations_daily=int(env.get("SENTINEL_INVESTIGATIONS_DAILY", "10")),
             investigation_timeout_sec=int(env.get("SENTINEL_INVESTIGATION_TIMEOUT_SEC", "1800")),
             parallel_ai=env.get("SENTINEL_PARALLEL_AI", "0") == "1",
+            sarvam_credit_inr=float(env.get("SARVAM_CREDIT_INR", "100")),
+            sarvam_stt_rate_per_min=float(env.get("SARVAM_STT_RATE_PER_MIN", "0.49")),
+            timezone=env.get("SENTINEL_TZ", "Asia/Kolkata"),
         )
 
 

@@ -1,0 +1,36 @@
+[Unit]
+Description=BizDocs usage API (read-only, for the Biz Usage widget)
+After=network.target bizdocs-sentinel.service
+ConditionPathExists=/etc/bizdocs-sentinel/usage-api.env
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+# Only its own token: the bot's keys (sentinel.env) are never given to this service.
+EnvironmentFile=/etc/bizdocs-sentinel/usage-api.env
+Environment=SENTINEL_DATA_DIR=/var/lib/bizdocs-sentinel
+WorkingDirectory=/opt/bizdocs-sentinel
+ExecStart=/usr/bin/python3 -u -m sentinel.usage_api
+Restart=always
+RestartSec=5
+MemoryMax=80M
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# SQLite needs the folder for its shared-memory file; the API opens the database read-only.
+ReadWritePaths=/var/lib/bizdocs-sentinel
+InaccessiblePaths=-/var/lib/bizdocs-sentinel/attachments -/var/lib/bizdocs-sentinel/repos -/var/lib/bizdocs-sentinel/work -/var/lib/bizdocs-sentinel/.claude -/var/lib/bizdocs-sentinel/.claude.json -/etc/bizdocs-sentinel/sentinel.env
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

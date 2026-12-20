@@ -24,6 +24,7 @@ from .db import Store
 from .investigate import Investigator, RepoMirror
 from .claude_runner import ClaudeRunner
 from .stt import SarvamClient, Transcriber
+from . import usage
 from .triage import Triage
 from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
@@ -49,6 +50,7 @@ ADMIN_HELP = (
     "/pause – stop processing (messages are still saved)\n"
     "/resume – resume processing\n"
     "/voice – last 3 voice-note transcripts (private chat only)\n"
+    "/usage – Sarvam spend and estimated credit left (private chat only)\n"
     "/tickets – open tickets · /ticket BD-0001 – details · /retry N – re-run a failed draft\n"
     "/report BD-0001 – investigation report · /investigate BD-0001 – investigate again\n"
     "/bind – (inside the support group) authorise that group"
@@ -89,10 +91,16 @@ class Sentinel:
         self._offline_since: float | None = None
         self.downloader = att.Downloader(store, api, cfg.data_dir, cfg.bot_token,
                                          cfg.storage_cap_mb, clock=clock)
+        prices = dict(usage.PRICES)
+        prices[("sarvam", "stt")] = usage.Rate(cfg.sarvam_stt_rate_per_min / 60, "second", "INR", "ceil",
+                                               f"Rs {cfg.sarvam_stt_rate_per_min}/min, rounded up per request")
+        self.meter = usage.Meter(store.conn, prices, clock=clock)
+        self.meter.ensure_pool("sarvam", cfg.sarvam_credit_inr, "INR")
+        self.meter.backfill_sarvam_transcripts()
         self.transcriber = Transcriber(
             store, cfg.data_dir,
             SarvamClient(cfg.sarvam_api_key) if cfg.sarvam_api_key else None,
-            cfg.stt_monthly_minutes, self._notify_admin, clock=clock)
+            cfg.stt_monthly_minutes, self._notify_admin, clock=clock, meter=self.meter)
         runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if cfg.claude_auth else None
         if runner is not None and not runner.available():
             log.error("Claude Code is not installed or not runnable; triage is off.")
@@ -244,7 +252,7 @@ class Sentinel:
             return
         if uid is not None and uid == self.admin_id:
             if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
-                       "report", "investigate"):
+                       "report", "investigate", "usage"):
                 self._admin_command(conn, msg["chat"]["id"], cmd, args)
             else:
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
@@ -323,6 +331,8 @@ class Sentinel:
             text = "▶️ Resumed."
         elif cmd == "status":
             text = self.status_text()
+        elif cmd == "usage" and chat_id == self.admin_id:
+            text = usage.summary_text(usage.summary(self.store.conn, self.clock(), self.cfg.timezone))
         elif cmd == "voice" and chat_id == self.admin_id:
             text = self.recent_transcripts()
         elif cmd == "tickets" and chat_id == self.admin_id:

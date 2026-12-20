@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import usage
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -215,6 +217,7 @@ class Store:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self.conn.executescript(usage.SCHEMA)
         self._migrate()
 
     def _migrate(self) -> None:
@@ -310,5 +313,5 @@ class Store:
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
         assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts",
                          "tickets", "ticket_events", "bot_messages",
-                         "investigations"}
+                         "investigations", "api_usage"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

@@ -31,7 +31,11 @@ fi
 bash "$APP_DIR/deploy/system-setup.sh"
 install -m 755 "$APP_DIR/deploy/sentinel-secret.sh" /usr/local/bin/sentinel-secret
 install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" /etc/systemd/system/bizdocs-sentinel.service
+install -m 755 "$APP_DIR/deploy/sentinel-usage.sh" /usr/local/bin/sentinel-usage
+install -m 644 "$APP_DIR/deploy/bizdocs-usage-api.service" /etc/systemd/system/bizdocs-usage-api.service
 systemctl daemon-reload
+# The widget API runs only once a token exists (sentinel-usage token); it is never started otherwise.
+if [[ -f /etc/bizdocs-sentinel/usage-api.env ]]; then systemctl restart bizdocs-usage-api || true; fi
 systemctl restart bizdocs-sentinel
 sleep 3
 if systemctl is-active -q bizdocs-sentinel; then

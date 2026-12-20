@@ -138,3 +138,26 @@ Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
 ```bash
 python3 -m unittest -v
 ```
+
+## Usage meter and the Biz Usage widget (v0.6)
+
+Sarvam has no balance API, so Sentinel meters its own spend: every successful
+Sarvam request is written to the `api_usage` table at the moment it succeeds
+(audio seconds rounded **up** per request × Rs 0.49/min, keyed by Sarvam's
+`request_id` so nothing is counted twice). Long notes are billed per 25 s piece.
+
+* `/usage` (admin, private chat) – spend, today, audio time, estimated credit left
+* `sentinel-usage show` – the same as JSON
+* `sentinel-usage sync sarvam 99.93` – copy "Credits Left" from the Sarvam
+  dashboard; estimates continue from that figure (this also absorbs costs the
+  meter cannot see, such as the 1 s test call `sentinel-secret SARVAM_API_KEY` makes)
+* `sentinel-usage token` – create/replace the widget token (shown once)
+
+The widget reads `GET /v1/usage` (Bearer token) from a separate, read-only
+service (`bizdocs-usage-api`, 127.0.0.1:8787). It holds no bot keys and returns
+aggregate numbers only. `deploy/usage-https-setup.sh` puts Caddy with a free
+Let's Encrypt certificate in front of it (opens ports 80/443; run it once).
+The Scriptable script is `widget/biz-usage.js`.
+
+Settings: `SARVAM_CREDIT_INR` (100), `SARVAM_STT_RATE_PER_MIN` (0.49), `SENTINEL_TZ` (Asia/Kolkata).
+A future provider (e.g. Groq) needs a rate in `usage.PRICES` and one `meter.record(...)` call.

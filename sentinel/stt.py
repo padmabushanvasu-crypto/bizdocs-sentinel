@@ -102,8 +102,9 @@ def split_audio(path: Path, workdir: Path, chunk_sec: int = CHUNK_SEC) -> list[P
 
 class Transcriber:
     def __init__(self, store, data_dir: Path, client: SarvamClient | None,
-                 monthly_minutes_cap: int, notify_admin, clock=time.time):
+                 monthly_minutes_cap: int, notify_admin, clock=time.time, meter=None):
         self.store = store
+        self.meter = meter  # usage.Meter: records every billed Sarvam request
         self.data_dir = Path(data_dir)
         self.client = client
         self.cap_sec = monthly_minutes_cap * 60
@@ -175,6 +176,8 @@ class Transcriber:
             texts, langs = [], []
             for p in pieces:
                 res = self.client.transcribe(p)
+                # Sarvam has billed this request now, even if a later piece fails: meter it at once.
+                self._meter(res, p, seconds if p == path else None, row["id"])
                 if res.get("transcript"):
                     texts.append(res["transcript"].strip())
                 if res.get("language_code"):
@@ -206,6 +209,17 @@ class Transcriber:
                   billed_seconds=seconds, month=self._month_key(), pieces=len(pieces),
                   attempts=row["attempts"] + 1, last_error=None, done_at=self.clock())
         return True
+
+    def _meter(self, res: dict, piece: Path, seconds: float | None, tid: int) -> None:
+        if self.meter is None:
+            return
+        try:
+            secs = seconds or probe_seconds(piece) or float(CHUNK_SEC)
+            rid = res.get("request_id")
+            self.meter.record("sarvam", "stt", secs, request_id=str(rid) if rid else None,
+                              model=MODEL, ref=f"transcript:{tid}")
+        except Exception:  # metering must never stop a transcription
+            log.exception("could not record Sarvam usage")
 
     def _retry_or_fail(self, row, error: str, retryable: bool) -> None:
         attempts = row["attempts"] + 1
