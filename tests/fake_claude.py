@@ -22,6 +22,31 @@ with open(d / "calls.jsonl", "a") as f:
                         "cwd": os.getcwd(), "env": sorted(os.environ)}) + "\n")
 mode = (d / "mode").read_text().strip() if (d / "mode").exists() else ""
 investigating = "investigate" in (sys.argv[2] if len(sys.argv) > 2 else "").lower()
+instr = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
+fixing = instr.startswith("fix the bizdocs") or "previous change" in instr
+if fixing:
+    # Fix runs: apply the edits for this round inside the worktree, then answer.
+    rnd = 2 if "previous change" in instr else 1
+    edits = d / f"fix_edits{rnd}.json"
+    if not edits.exists():
+        edits = d / "fix_edits1.json"
+    if edits.exists():
+        for rel, content in json.loads(edits.read_text()).items():
+            target = Path(rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+    if (d / "fix_mode").exists():
+        fm = (d / "fix_mode").read_text().strip()
+        if fm.startswith("sleep"):
+            import time
+            time.sleep(float(fm.split(":")[1]))
+        elif fm == "limit":
+            print(json.dumps({"type": "result", "is_error": True, "result": "Claude usage limit reached"}))
+            sys.exit(1)
+    print(json.dumps({"type": "result", "is_error": False, "result": "",
+                      "structured_output": json.loads((d / "fix_answer.json").read_text()),
+                      "total_cost_usd": 0.02, "num_turns": 5, "session_id": "s2"}))
+    sys.exit(0)
 if investigating and (d / "inv_mode").exists():
     mode = (d / "inv_mode").read_text().strip()
 if mode.startswith("sleep"):

@@ -23,7 +23,7 @@ command -v apt-get >/dev/null || fail "This installer expects Ubuntu or Debian."
 say "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git python3 sqlite3 ca-certificates curl ffmpeg gnupg ufw unattended-upgrades >/dev/null
+apt-get install -y -qq git python3 sqlite3 ca-certificates curl ffmpeg gnupg ufw unattended-upgrades nodejs npm >/dev/null
 
 say "Turning on automatic security updates and the firewall"
 dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true

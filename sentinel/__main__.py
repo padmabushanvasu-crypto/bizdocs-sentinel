@@ -31,6 +31,8 @@ def main() -> int:
         logging.critical("%s", e)
         return 2
     logging.getLogger().handlers[0].addFilter(_Redact(cfg.bot_token))
+    if cfg.github_token:
+        logging.getLogger().handlers[0].addFilter(_Redact(cfg.github_token))
 
     stopping = {"flag": False}
 
