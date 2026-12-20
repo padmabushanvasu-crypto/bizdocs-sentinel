@@ -188,6 +188,29 @@ CREATE TABLE IF NOT EXISTS investigations (
 );
 CREATE INDEX IF NOT EXISTS ix_inv_status ON investigations(status, next_try_at);
 
+-- Phase 6: owner-requested fixes, each on its own sentinel/* branch. Approval (Phase 7)
+-- binds to head_sha: any new commit means a new approval.
+CREATE TABLE IF NOT EXISTS fixes (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id        INTEGER NOT NULL REFERENCES tickets(id),
+    investigation_id INTEGER REFERENCES investigations(id),
+    status           TEXT NOT NULL,     -- queued | running | ready | no_fix | rejected | checks_failed | failed
+    branch           TEXT,
+    note             TEXT,              -- owner's note for Claude
+    base_sha         TEXT,
+    head_sha         TEXT,
+    pushed           INTEGER NOT NULL DEFAULT 0,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_try_at      REAL NOT NULL DEFAULT 0,
+    result_json      TEXT,
+    diff             TEXT,
+    error            TEXT,
+    created_at       REAL NOT NULL,
+    started_at       REAL,
+    finished_at      REAL
+);
+CREATE INDEX IF NOT EXISTS ix_fixes_status ON fixes(status, next_try_at);
+
 -- Messages the bot posted in the group, so a reply to the bot joins the right ticket.
 CREATE TABLE IF NOT EXISTS bot_messages (
     chat_id    INTEGER NOT NULL,
@@ -313,5 +336,5 @@ class Store:
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
         assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts",
                          "tickets", "ticket_events", "bot_messages",
-                         "investigations", "api_usage"}
+                         "investigations", "api_usage", "fixes"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

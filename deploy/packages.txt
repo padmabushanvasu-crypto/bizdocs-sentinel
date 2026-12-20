@@ -6,3 +6,6 @@ ca-certificates
 curl
 ffmpeg
 gnupg
+# Phase 6: build and test BizDocs fixes
+nodejs
+npm

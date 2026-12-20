@@ -239,7 +239,7 @@ class Triage:
                       "</existing_ticket>"]
         opens = conn.execute(
             "SELECT code, title, affected_area FROM tickets WHERE status IN ('triaged','needs_info','awaiting_owner',"
-            "'investigated') "
+            "'investigated','fix_ready') "
             "AND thread_id<>? ORDER BY id DESC LIMIT 40", (thread_id,)).fetchall()
         parts.append("<open_tickets>")
         parts += [f"{t['code']}: {_esc(t['title'])} [{_esc(t['affected_area'])}]" for t in opens] or ["(none)"]
@@ -333,7 +333,7 @@ class Triage:
         dup = None
         if ans["duplicate_of"]:
             dup = conn.execute("SELECT * FROM tickets WHERE code=? AND thread_id<>? AND status IN "
-                               "('triaged','needs_info','awaiting_owner','investigated')",
+                               "('triaged','needs_info','awaiting_owner','investigated','fix_ready')",
                                (ans["duplicate_of"], tid)).fetchone()
 
         if dup is not None:
@@ -344,8 +344,8 @@ class Triage:
             status = "awaiting_owner"
         else:
             status = "triaged"
-        if existing is not None and existing["status"] == "investigated" and status == "triaged":
-            status = "investigated"  # new details on an investigated ticket: keep its report
+        if existing is not None and existing["status"] in ("investigated", "fix_ready") and status == "triaged":
+            status = existing["status"]  # new details on an investigated/fixed ticket: keep its report
 
         fields = dict(
             status=status, category=ans["category"], priority=ans["priority"], severity=ans["severity"],
@@ -387,7 +387,7 @@ class Triage:
             text = (f"❓ {code}: {ans['clarification_question']}\n\n"
                     f"↩️ Please reply to this message. / இந்த message-க்கு reply பண்ணுங்க.")
         elif status in ("triaged", "awaiting_owner") and old_status not in ("triaged", "awaiting_owner",
-                                                                            "investigated"):
+                                                                            "investigated", "fix_ready"):
             lead = "✅ Thanks, understood." if old_status == "needs_info" else "📝 Logged."
             text = (f"{lead} {code} — {ans['title']}\nType: {cat} · Priority: {ans['priority']}\n"
                     f"We are checking this. / இதை சரிபார்க்கிறோம்.")

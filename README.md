@@ -16,13 +16,38 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 3a | Voice notes → text with Sarvam (Tamil / Tanglish / English) | ✅ built (50 tests total) |
 | 3b–4 | Claude reads each draft (text, transcripts, screenshots) → ticket BD-0001, type, priority, duplicates, clarification questions | ✅ built (66 tests total) |
 | 5 | Read-only investigation of the BizDocs code → private report | ✅ built (77 tests total) |
-| 6 | Fixes in isolated worktrees (needs owner's go + 4 GB server) | next |
-| 4 | Ticket database, classification, duplicates | |
-| 5 | Read-only BizDocs investigation | |
-| 6 | Fixes in isolated worktrees (needs owner's explicit go) | |
-| 7 | Regression tests + approval buttons bound to commit SHA | |
+| 6 | Owner-requested fixes on `sentinel/*` branches, tested, never merged | ✅ built (95 tests total) |
+| 7 | Approval buttons bound to commit SHA, merge after approval | |
 | 8 | Dashboard, release path | |
 | 9 | End-to-end scenarios, pilot | |
+
+## Phase 6: fixes (only when the owner asks)
+
+`/fix BD-0001 [note]` in the private chat with the bot. Needs a finished investigation and ~4 GB RAM.
+
+1. A fresh git worktree of BizDocs on branch `sentinel/bd-0001-f<N>`; packages installed with `npm ci --ignore-scripts`.
+2. Baseline checks on main (cached per commit): `npm test` and `tsc --noEmit -p tsconfig.app.json`.
+   main already has type errors, so the rule is **no new** type errors, no new test failures, no fewer passing tests.
+3. Claude edits files (Read/Grep/Glob/Edit/Write only — **no shell, no web, no sub-agents**).
+4. Safety guard rejects changes to `supabase/`, `*.sql`, package/lock files, build/deploy config, CI, `.claude/`,
+   `CLAUDE.md`, governance docs, `.env*`, `public/`, `index.html`; deleted or renamed files; symlinks;
+   more than 15 files or 800 lines. Database changes come out as SQL for the owner — never run.
+5. Sentinel runs the checks itself. If they fail, Claude gets one more round with the output.
+6. Commit as "BizDocs Sentinel", push **only** `HEAD:refs/heads/sentinel/...` (the token is given only to that
+   `git push`, through the environment). The full `vite build` needs ~4.5 GB RAM, so on a 4 GB server it is left
+   to Vercel's preview build of the branch.
+7. Report to the owner: what changed, files, checks, risk, protected areas, compare link. Nothing is merged.
+
+Commands: `/fix BD-0001 [note]`, `/fixes`, `/diff F3` (or `/diff BD-0001`).
+Settings: `GITHUB_TOKEN` (secret), `SENTINEL_FIXES_DAILY` (3), `SENTINEL_FIX_TIMEOUT_SEC` (3600),
+`SENTINEL_FIX_MIN_RAM_MB` (3500), `SENTINEL_FIX_FULL_BUILD` (auto|always|never).
+
+GitHub token: a token created by the owner's own account acts as the owner, so any rule the owner
+bypasses, the token bypasses too. Use a separate GitHub account for Sentinel (machine user):
+add it to `bizdocs-V2` as a collaborator (Write), create a **classic** token on that account with only
+`public_repo` (fine-grained tokens cannot reach another person's repository), and protect `main` with a ruleset
+(restrict updates, block force pushes and deletions) that only the repository admin (the owner) bypasses.
+Then Sentinel can push `sentinel/*` branches and GitHub itself refuses any push to `main`.
 
 ## Install (Ubuntu 24.04 server, as root)
 

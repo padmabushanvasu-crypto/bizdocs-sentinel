@@ -21,6 +21,9 @@ log = logging.getLogger("sentinel.claude")
 
 BLOCKED_TOOLS = ("Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task,Agent,"
                  "TodoWrite,KillShell,BashOutput,Monitor,AskUserQuestion")
+# Phase 6 fix runs may edit files inside their worktree, but still get no shell, web or sub-agents.
+FIX_BLOCKED_TOOLS = ("Bash,NotebookEdit,WebFetch,WebSearch,Task,Agent,TodoWrite,KillShell,BashOutput,"
+                     "Monitor,AskUserQuestion")
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
             "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
 AUTH_HINTS = ("invalid api key", "please run /login", "not logged in", "authentication",
@@ -63,7 +66,8 @@ class ClaudeRunner:
         return env
 
     def command(self, instruction: str, system: str, schema: dict, allowed: str = "Read",
-                max_turns: int | None = None, add_dirs: tuple = ()) -> list[str]:
+                max_turns: int | None = None, add_dirs: tuple = (),
+                blocked: str = BLOCKED_TOOLS) -> list[str]:
         cmd = [
             self.binary, "-p", instruction,
             "--output-format", "json",
@@ -72,7 +76,7 @@ class ClaudeRunner:
             "--max-turns", str(max_turns or self.max_turns),
             "--permission-mode", "dontAsk",
             "--allowedTools", allowed,
-            "--disallowedTools", BLOCKED_TOOLS,
+            "--disallowedTools", blocked,
             "--append-system-prompt", system,
         ]
         for d in add_dirs:
@@ -101,13 +105,17 @@ class ClaudeRunner:
         return {"output": so, "cost_usd": data.get("total_cost_usd"), "turns": data.get("num_turns"),
                 "session_id": data.get("session_id")}
 
-    def run(self, instruction: str, stdin_text: str, system: str, schema: dict, workdir: Path) -> dict:
-        cmd = self.command(instruction, system, schema)
+    def run(self, instruction: str, stdin_text: str, system: str, schema: dict, workdir: Path,
+            allowed: str = "Read", max_turns: int | None = None, add_dirs: tuple = (),
+            blocked: str = BLOCKED_TOOLS, timeout: int | None = None) -> dict:
+        cmd = self.command(instruction, system, schema, allowed=allowed, max_turns=max_turns,
+                           add_dirs=add_dirs, blocked=blocked)
+        limit = timeout or self.timeout
         try:
             proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True,
-                                  cwd=str(workdir), env=self._env(), timeout=self.timeout)
+                                  cwd=str(workdir), env=self._env(), timeout=limit)
         except subprocess.TimeoutExpired:
-            raise ClaudeError(f"Claude did not finish within {self.timeout}s") from None
+            raise ClaudeError(f"Claude did not finish within {limit}s") from None
         except OSError as e:
             raise ClaudeError(f"could not start Claude Code: {type(e).__name__}") from None
         return self.parse(proc.returncode, proc.stdout, proc.stderr)

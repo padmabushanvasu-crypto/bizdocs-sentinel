@@ -40,6 +40,19 @@ class Config:
     sarvam_credit_inr: float = 100.0      # starting Sarvam credit (free signup grant)
     sarvam_stt_rate_per_min: float = 0.49 # Sarvam pay-as-you-go speech-to-text, Rs/min excl. GST
     timezone: str = "Asia/Kolkata"        # for "today" in usage figures
+    # Phase 6: fixes on sentinel/* branches, only on the owner's /fix command
+    github_token: str = ""         # fine-grained token for bizdocs-V2 (contents read/write); main is protected
+    fixes_daily: int = 3
+    fix_timeout_sec: int = 3600    # whole fix job
+    fix_claude_timeout_sec: int = 1500
+    fix_max_turns: int = 80
+    fix_min_ram_mb: int = 3500     # refuse to fix on the 1 GB server
+    fix_node_heap_mb: int = 2560
+    fix_full_build: str = "auto"   # auto = only with >= 6 GB RAM (vite build needs ~4.5 GB); else Vercel preview
+    fix_install_cmd: tuple = ("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline")
+    fix_test_cmd: tuple = ("npm", "test")
+    fix_typecheck_cmd: tuple = ("npx", "--no-install", "tsc", "--noEmit", "-p", "tsconfig.app.json")
+    fix_build_cmd: tuple = ("npm", "run", "build")
 
     @property
     def db_path(self) -> Path:
@@ -80,6 +93,12 @@ class Config:
             sarvam_credit_inr=float(env.get("SARVAM_CREDIT_INR", "100")),
             sarvam_stt_rate_per_min=float(env.get("SARVAM_STT_RATE_PER_MIN", "0.49")),
             timezone=env.get("SENTINEL_TZ", "Asia/Kolkata"),
+            github_token=env.get("GITHUB_TOKEN", "").strip(),
+            fixes_daily=int(env.get("SENTINEL_FIXES_DAILY", "3")),
+            fix_timeout_sec=int(env.get("SENTINEL_FIX_TIMEOUT_SEC", "3600")),
+            fix_min_ram_mb=int(env.get("SENTINEL_FIX_MIN_RAM_MB", "3500")),
+            fix_node_heap_mb=int(env.get("SENTINEL_FIX_NODE_HEAP_MB", "2560")),
+            fix_full_build=env.get("SENTINEL_FIX_FULL_BUILD", "auto"),
         )
 
 
