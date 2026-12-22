@@ -77,7 +77,7 @@ class Intake(_Helpers):
         self.tap(EMPLOYEE, "general discussion")
         self.settle()
         self.assertEqual(self.store.count("tickets"), 0)
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual([c["argv"][c["argv"].index("--model") + 1] for c in self.calls()], ["haiku", "sonnet"])
 
     def test_confirmed_issue_that_claude_still_doubts_asks_for_details(self):
         self.say(EMPLOYEE, "idhu paarunga", answer(**AMBIG))

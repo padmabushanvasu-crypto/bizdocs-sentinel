@@ -93,6 +93,7 @@ class Phase6(unittest.TestCase):
             self.bot.process_update(u)
         self.bot.flush_outbox()
         self.api.sent.clear()
+        self.store.set("autofix", "0")   # these tests start fixes by hand
         self.write("answer.json", answer())
         self.write("inv_answer.json", inv_answer())
         self.write("fix_answer.json", fix_answer())
@@ -325,7 +326,7 @@ class Phase6(unittest.TestCase):
         self.assertIn("F1 change", self.admin()[-1])
         self.say("/status")
         st = self.admin()[-1]
-        self.assertIn("v0.7.0", st)
+        self.assertIn("v0.8.0", st)
         self.assertIn("1 fix ready", st)
         self.assertIn("Fixes: none running, 0 queued", st)
         self.assertIn("fixes on /fix", st)

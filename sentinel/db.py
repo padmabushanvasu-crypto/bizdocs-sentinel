@@ -236,6 +236,39 @@ CREATE TABLE IF NOT EXISTS prompts (
 );
 CREATE INDEX IF NOT EXISTS ix_prompts_open ON prompts(status, expires_at);
 
+-- Phase 7b: approved deployments. One row per approval; approved_by + head_sha are the approval.
+CREATE TABLE IF NOT EXISTS deployments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind          TEXT NOT NULL,     -- deploy | rollback | external (merged on GitHub by the owner)
+    fix_id        INTEGER REFERENCES fixes(id),
+    ticket_id     INTEGER NOT NULL REFERENCES tickets(id),
+    head_sha      TEXT NOT NULL,
+    pr_number     INTEGER NOT NULL,
+    branch        TEXT NOT NULL,
+    status        TEXT NOT NULL,     -- approved | merging | owner_merge | building | checking | smoking | verified | ...
+    approved_by   INTEGER,
+    approved_at   REAL,
+    rollback_sha  TEXT,              -- main before the merge
+    merge_sha     TEXT,
+    before_bundle TEXT,
+    signed        INTEGER NOT NULL DEFAULT 0,   -- the approval was posted to GitHub for this commit
+    note          TEXT,                          -- what could not be verified
+    errors_at     REAL,                          -- when new app errors were looked up afterwards
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_at       REAL NOT NULL DEFAULT 0,
+    error         TEXT,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    finished_at   REAL
+);
+-- The same commit can never be deployed twice at once.
+CREATE UNIQUE INDEX IF NOT EXISTS ix_deploy_once ON deployments(head_sha)
+    WHERE status IN ('approved','merging','owner_merge','building','checking','smoking','verified');
+
+CREATE TABLE IF NOT EXISTS claude_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, kind TEXT NOT NULL, model TEXT, turns INTEGER
+);
+
 -- Messages the bot posted in the group, so a reply to the bot joins the right ticket.
 CREATE TABLE IF NOT EXISTS bot_messages (
     chat_id    INTEGER NOT NULL,
@@ -252,6 +285,21 @@ CREATE TABLE IF NOT EXISTS bot_messages (
 MIGRATIONS = [
     ("messages", "thread_id", "ALTER TABLE messages ADD COLUMN thread_id INTEGER REFERENCES threads(id)"),
     ("threads", "ai_attempts", "ALTER TABLE threads ADD COLUMN ai_attempts INTEGER NOT NULL DEFAULT 0"),
+    ("investigations", "kind", "ALTER TABLE investigations ADD COLUMN kind TEXT NOT NULL DEFAULT 'investigate'"),
+    ("investigations", "note", "ALTER TABLE investigations ADD COLUMN note TEXT"),
+    ("investigations", "interrupted", "ALTER TABLE investigations ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0"),
+    ("investigations", "reply_kind", "ALTER TABLE investigations ADD COLUMN reply_kind TEXT"),
+    ("investigations", "reply_ref", "ALTER TABLE investigations ADD COLUMN reply_ref INTEGER"),
+    ("tickets", "session_id", "ALTER TABLE tickets ADD COLUMN session_id TEXT"),
+    ("tickets", "fix_session_id", "ALTER TABLE tickets ADD COLUMN fix_session_id TEXT"),
+    ("fixes", "mode", "ALTER TABLE fixes ADD COLUMN mode TEXT NOT NULL DEFAULT 'new'"),
+    ("fixes", "parent_id", "ALTER TABLE fixes ADD COLUMN parent_id INTEGER"),
+    ("fixes", "auto", "ALTER TABLE fixes ADD COLUMN auto INTEGER NOT NULL DEFAULT 0"),
+    ("fixes", "pr_number", "ALTER TABLE fixes ADD COLUMN pr_number INTEGER"),
+    ("fixes", "pr_closed", "ALTER TABLE fixes ADD COLUMN pr_closed INTEGER NOT NULL DEFAULT 0"),
+    ("fixes", "interrupted", "ALTER TABLE fixes ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0"),
+    ("prompts", "remind_at", "ALTER TABLE prompts ADD COLUMN remind_at REAL"),
+    ("prompts", "reminders", "ALTER TABLE prompts ADD COLUMN reminders INTEGER NOT NULL DEFAULT 0"),
     ("tickets", "resolution", "ALTER TABLE tickets ADD COLUMN resolution TEXT"),
     ("tickets", "owner_approved", "ALTER TABLE tickets ADD COLUMN owner_approved INTEGER NOT NULL DEFAULT 0"),
     ("threads", "next_try_at", "ALTER TABLE threads ADD COLUMN next_try_at REAL NOT NULL DEFAULT 0"),
@@ -261,6 +309,7 @@ MIGRATIONS = [
 class Store:
     def __init__(self, path: Path | str):
         self.path = str(path)
+        self.clock = time.time
         self.conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -327,7 +376,7 @@ class Store:
             detail = json.dumps(detail, ensure_ascii=False)
         (conn or self.conn).execute(
             "INSERT INTO audit_log(ts,event,actor_id,chat_id,detail) VALUES(?,?,?,?,?)",
-            (time.time(), event, actor_id, chat_id, detail),
+            (self.clock(), event, actor_id, chat_id, detail),
         )
 
     # ---- messages -------------------------------------------------------
@@ -363,5 +412,5 @@ class Store:
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
         assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts",
                          "tickets", "ticket_events", "bot_messages",
-                         "investigations", "api_usage", "fixes", "prompts"}
+                         "investigations", "api_usage", "fixes", "prompts", "deployments", "claude_runs"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

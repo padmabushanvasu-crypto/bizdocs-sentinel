@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 
 class ConfigError(RuntimeError):
@@ -31,6 +31,8 @@ class Config:
     claude_auth: bool = False      # a Claude plan token or API key is configured
     claude_bin: str = "claude"
     claude_model: str = "sonnet"
+    claude_triage_model: str = "haiku"   # sorts group messages; the main model re-reads only the doubtful ones
+    app_url: str = "https://bizdocs-v2.vercel.app"   # checked before and after every deployment
     ai_daily_runs: int = 40        # max Claude triage runs per day (protects plan limits)
     repo_url: str = "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"
     repo_branch: str = "main"
@@ -41,6 +43,13 @@ class Config:
     sarvam_stt_rate_per_min: float = 0.49 # Sarvam pay-as-you-go speech-to-text, Rs/min excl. GST
     timezone: str = "Asia/Kolkata"        # for "today" in usage figures
     # Phase 6: fixes on sentinel/* branches, only on the owner's /fix command
+    work_dir: Path | None = None   # copies of code and files that Claude works in; None = inside data_dir
+    deploy_app_id: str = ""        # GitHub App that merges after approval; its key comes from systemd credentials
+    deploy_key: str = ""           # path of that key
+    sentry_token: str = ""         # optional, read only: error reports BizDocs already sends to Sentry
+    sentry_api: str = "https://us.sentry.io/api/0"
+    sentry_org: str = "4511123639894016"
+    sentry_project: str = "4511123672465408"
     github_token: str = ""         # fine-grained token for bizdocs-V2 (contents read/write); main is protected
     fixes_daily: int = 3
     fix_timeout_sec: int = 3600    # whole fix job
@@ -60,6 +69,10 @@ class Config:
     fix_ci_timeout_sec: int = 1800
     fix_ci_start_timeout_sec: int = 300
     fix_ci_poll_sec: float = 20
+
+    @property
+    def work_root(self) -> Path:
+        return self.work_dir or self.data_dir
 
     @property
     def db_path(self) -> Path:
@@ -88,9 +101,16 @@ class Config:
             sarvam_api_key=env.get("SARVAM_API_KEY", "").strip(),
             stt_monthly_minutes=int(env.get("SENTINEL_STT_MONTHLY_MINUTES", "600")),
             claude_auth=bool(env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-                             or env.get("ANTHROPIC_API_KEY", "").strip()),
+                             or env.get("ANTHROPIC_API_KEY", "").strip()
+                             or env.get("SENTINEL_CLAUDE_ISOLATED") == "1"),
+            work_dir=Path(env["SENTINEL_WORK_DIR"]) if env.get("SENTINEL_WORK_DIR") else None,
+            deploy_app_id=env.get("SENTINEL_DEPLOY_APP_ID", "").strip(),
+            deploy_key=str(Path(env["CREDENTIALS_DIRECTORY"]) / "deploy-key") if env.get("CREDENTIALS_DIRECTORY") else "",
+            sentry_token=env.get("SENTRY_TOKEN", "").strip(),
             claude_bin=env.get("SENTINEL_CLAUDE_BIN", "claude"),
             claude_model=env.get("SENTINEL_CLAUDE_MODEL", "sonnet"),
+            claude_triage_model=env.get("SENTINEL_CLAUDE_TRIAGE_MODEL", "haiku"),
+            app_url=env.get("SENTINEL_APP_URL", "https://bizdocs-v2.vercel.app"),
             ai_daily_runs=int(env.get("SENTINEL_AI_DAILY_RUNS", "40")),
             repo_url=env.get("SENTINEL_REPO_URL", "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"),
             repo_branch=env.get("SENTINEL_REPO_BRANCH", "main"),

@@ -49,7 +49,7 @@ class FakeAPI:
         self.next_id += 1
         self.sent.append((chat_id, text))
         if reply_markup:
-            self.keyboards.append((chat_id, self.next_id, text, reply_markup["inline_keyboard"]))
+            self.keyboards.append((chat_id, self.next_id, text, reply_markup.get("inline_keyboard", [])))
         return {"message_id": self.next_id}
 
     def edit_message(self, chat_id, message_id, text):

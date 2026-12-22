@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create the BizDocs deploy app</title>
+<style>
+  body{font:17px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1.25rem;color:#1b2430;background:#fff}
+  h1{font-size:1.5rem;line-height:1.25} button{font:inherit;font-weight:600;padding:.8rem 1.2rem;border:0;border-radius:8px;background:#1f6f43;color:#fff;cursor:pointer}
+  button:focus-visible{outline:3px solid #8fc7a8} li{margin:.4rem 0}
+</style>
+<h1>Create the BizDocs deploy app</h1>
+<p>This opens GitHub with everything filled in. The app belongs to you, is private, and can only work on repositories you install it on.</p>
+<ul>
+  <li>It may merge pull requests and mark a commit as approved.</li>
+  <li>It cannot change settings, rules, workflows, secrets or people.</li>
+</ul>
+<form action="https://github.com/settings/apps/new?state=bizdocs" method="post">
+  <input type="hidden" name="manifest" id="m">
+  <button>Continue on GitHub</button>
+</form>
+<p>After you confirm there, GitHub shows a page whose address contains <b>?code=…</b>. Copy that address: the server asks for it. It works once, for one hour.</p>
+<script>
+  document.getElementById("m").value = JSON.stringify({
+    name: "BizDocs Deploy " + Math.random().toString(36).slice(2, 6),
+    url: "https://github.com/padmabushanvasu-crypto/bizdocs-sentinel",
+    redirect_url: "https://github.com/padmabushanvasu-crypto/bizdocs-sentinel",
+    description: "Merges BizDocs fixes after the owner approves them in Telegram.",
+    public: false, default_events: [],
+    default_permissions: { contents: "write", pull_requests: "write", statuses: "write" }
+  });
+</script>
+</html>

@@ -1,13 +1,17 @@
 [Unit]
 Description=BizDocs Sentinel (Telegram support agent)
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target bizdocs-claude.socket
+After=network-online.target bizdocs-claude.socket
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=sentinel
 Group=sentinel
+SupplementaryGroups=sentinel-work
+UMask=0027
+# Claude runs as another user behind a socket; this service never holds the Claude login.
+Environment=SENTINEL_WORK_DIR=/var/lib/bizdocs-work SENTINEL_CLAUDE_BIN=/usr/local/bin/sentinel-claude SENTINEL_CLAUDE_ISOLATED=1
 EnvironmentFile=/etc/bizdocs-sentinel/sentinel.env
 WorkingDirectory=/opt/bizdocs-sentinel
 ExecStart=/usr/bin/python3 -u -m sentinel
@@ -20,7 +24,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/bizdocs-sentinel
+ReadWritePaths=/var/lib/bizdocs-sentinel /var/lib/bizdocs-work
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

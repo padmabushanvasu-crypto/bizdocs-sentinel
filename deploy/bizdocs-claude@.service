@@ -1,0 +1,34 @@
+[Unit]
+Description=BizDocs Sentinel: one Claude run (isolated user)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+User=sentinel-claude
+Group=sentinel-claude
+SupplementaryGroups=sentinel-work
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+EnvironmentFile=/etc/bizdocs-sentinel/claude.env
+Environment=HOME=/var/lib/bizdocs-claude SENTINEL_WORK_DIR=/var/lib/bizdocs-work
+WorkingDirectory=/var/lib/bizdocs-claude
+ExecStart=/usr/bin/python3 -I /opt/bizdocs-sentinel/sentinel/claude_gate.py
+UMask=0007
+RuntimeMaxSec=2400
+
+# Only its own login folder and the work folder. Sentinel's keys, database and approvals do not exist for it.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+InaccessiblePaths=-/var/lib/bizdocs-sentinel -/etc/bizdocs-sentinel -/etc/caddy
+ReadWritePaths=/var/lib/bizdocs-claude /var/lib/bizdocs-work
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true

@@ -18,9 +18,76 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 5 | Read-only investigation of the BizDocs code → private report | ✅ built (77 tests total) |
 | 6 | Owner-requested fixes on `sentinel/*` branches, tested free on GitHub Actions, never merged | ✅ built (124 tests total) |
 | 7a | Conversational intake and inline buttons | ✅ built (162 tests total) |
-| 7b | Approval bound to commit SHA, merge after approval | |
-| 8 | Dashboard, release path | |
+| 7b | Resumable Claude sessions, owner decisions, low-risk fixes prepared alone, approved deployments with checks and undo | ✅ built (219 tests total) |
+| 8 | Dashboard | |
 | 9 | End-to-end scenarios, pilot | |
+
+## Phase 7b: autonomous work, decisions and deployments (v0.8.0)
+
+**Sessions.** Each ticket has one investigation session and one development session in Claude Code
+(`--session-id`, then `--resume`). The ids are saved before Claude starts, so replies, decisions, restarts and
+reboots continue the same conversation. If a session is gone (Claude keeps them 30 days) a new one starts with
+the full case and the last report.
+
+**What happens without the owner**
+- Claude asks the reporter for missing facts (at most 3 times per ticket) and continues with the answer.
+- User mistakes and expected behaviour are explained to the reporter (from 70% confidence).
+- A fix is prepared and tested alone only if ALL hold, checked in code (`may_prepare_alone`): code bug, frontend
+  only, low risk, at least 70% confidence, no protected area, nothing about stock, money, BOM, conversions,
+  numbering or permissions in the files or database objects, no injection flag, first fix for the ticket.
+  `/auto off` turns this off.
+
+**What needs the owner's tap** (private chat): preparing any other fix; putting any fix live; undoing one.
+Buttons: Prepare fix or Approve and put live, Explain further, Request changes (text, voice or screenshot; replying to
+the card with words does the same), Defer, Reject.
+
+**Going live** (`deployer.py`, the only code that can merge)
+1. The approval is one row: administrator, fix, exact commit. A fix can be approved once.
+2. Checks: same commit, pull request open, same files as shown, only `src/`, `tests/`, `e2e/`, on the current main, Vercel
+   preview built, BizDocs healthy. If main moved, the change is re-tested on it and needs a new approval.
+3. Squash merge with GitHub's `sha` guard. If GitHub allows only the owner to merge, the owner gets a link and
+   Sentinel notices the merge.
+4. Vercel's result is read from the commit on GitHub (no Vercel key). Then the app page and its program file are loaded and
+   the program file must have changed.
+5. The reporter is asked: working / still a problem / check later. `/done` is only for changes made elsewhere.
+6. A failed build or unhealthy app is reported with an Undo button. Undo restores main's files exactly as before.
+
+Database changes are never deployed. They come out as SQL for the owner.
+
+**Who can do what on GitHub** (`deploy/github/rulesets.py`)
+
+| Identity | Can | Cannot |
+|---|---|---|
+| Claude | nothing; it has no GitHub login | |
+| `bizdocs-sentinel-bot` (branch account) | push `sentinel/*` branches, open pull requests | touch main, change workflows, give a valid approval |
+| Deploy app (owner's own GitHub App, bizdocs-V2 only, 1-hour tokens) | mark a commit approved, merge a pull request | push to main, pass the two required checks, change settings, rules, workflows |
+| Owner | everything, as before | |
+
+main accepts a merge by the deploy app only when that exact commit has both "Sentinel verdict" (GitHub runs the
+tests, types, build and folder rules itself, with the script taken from main) and "sentinel/approval" (counted only from
+the deploy app, set only after the owner's tap). A new commit has neither. "For pull requests only" lifts one
+rule for the app, "restrict updates"; the required checks live in a second ruleset that it cannot bypass.
+Set up with `sentinel-deploy-setup`. Without the app, the owner gets a link and merges on GitHub.
+
+**Claude's own Linux user** (`claude_gate.py`): Claude runs as `sentinel-claude` behind a local socket. It holds only the
+Claude login. It cannot read keys, the database, approvals or the deploy key, or see Sentinel's process. The gate also
+refuses any Claude command line with a shell, web access or folders outside `/var/lib/bizdocs-work`.
+
+**Live check**: Vercel says production is this commit; the live page carries this commit; the app starts; then GitHub
+opens the main screens in a real browser (`.github/sentinel/smoke.mjs` in bizdocs-V2). Signed-in screens are opened too if
+the repository secrets `SMOKE_EMAIL` and `SMOKE_PASSWORD` exist. Live and healthy is reported apart from solved.
+
+**App errors** (optional): BizDocs already reports errors to Sentry with personal data removed. With
+`sentinel-secret SENTRY_TOKEN` (an internal integration with only Issue & Event: Read) Claude sees recent errors, and new
+errors after a deployment are reported. No Supabase or Vercel key is used.
+
+**Pilot**: `/pilot` lists 17 things and ticks each one from Sentinel's own records. Until `/pilot finish`, preparing any fix
+and telling an employee "nothing is broken" need the owner's tap. `/drill` and `/drill bad` practise a release.
+
+**Emergency**: `/stop` ends Claude and holds everything. `/resume` continues.
+**Cost**: messages are sorted by a light model (`SENTINEL_CLAUDE_TRIAGE_MODEL`, haiku); doubtful ones are read again by the
+main model. `/status` shows today's runs.
+**Not covered**: Sentinel cannot read Supabase logs. It never runs SQL.
 
 ## Phase 7a: conversational intake and buttons (v0.7.0)
 
@@ -99,7 +166,9 @@ Then in Telegram:
 |---|---|
 | Is it running? | `systemctl status bizdocs-sentinel` |
 | Live log | `journalctl -u bizdocs-sentinel -f` |
-| Update to latest | `sentinel-update` (prints the rollback command if it fails) |
+| Update to latest | `sentinel-update` (copies the database first) |
+| Check the server | `sentinel-selfcheck` (also runs after every update) |
+| Go back one version | `sentinel-rollback` (add `--database` to restore the copy too) |
 | Change bot token | `bash install.sh --reset-token` |
 | Set a key or setting | `sentinel-secret NAME` (e.g. `SARVAM_API_KEY`) |
 
