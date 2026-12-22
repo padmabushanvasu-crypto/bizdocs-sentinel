@@ -258,6 +258,16 @@ class Flow(g6.Phase6GitHub):
         self.assertEqual((self.dep()["kind"], self.dep()["status"]), ("external", "verified"))
         self.assertIn("Idhu ippo live", self.group())
 
+    def test_upgrade_with_a_fix_that_is_already_live(self):
+        """BD-0004 on the real server: merged through PR #161 before this version existed."""
+        self.ready_to_deploy()
+        self.gh.merge(1)
+        self.store.conn.execute("UPDATE fixes SET pr_number=NULL")
+        self.store.conn.execute("DELETE FROM prompts")
+        self.go()
+        self.assertEqual((len(self.gh.prs), self.gh.merges, self.store.count("prompts", "kind='deploy'")), (1, 1, 0))
+        self.assertEqual((self.dep()["kind"], self.dep()["status"]), ("external", "verified"))
+
     def test_build_failure_then_undo(self):
         self.ready_to_deploy()
         real = self.gh.merge

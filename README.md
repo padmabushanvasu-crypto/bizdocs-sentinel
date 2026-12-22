@@ -18,7 +18,7 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 5 | Read-only investigation of the BizDocs code → private report | ✅ built (77 tests total) |
 | 6 | Owner-requested fixes on `sentinel/*` branches, tested free on GitHub Actions, never merged | ✅ built (124 tests total) |
 | 7a | Conversational intake and inline buttons | ✅ built (162 tests total) |
-| 7b | Resumable Claude sessions, owner decisions, low-risk fixes prepared alone, approved deployments with checks and undo | ✅ built (195 tests total) |
+| 7b | Resumable Claude sessions, owner decisions, low-risk fixes prepared alone, approved deployments with checks and undo | ✅ built (196 tests total) |
 | 8 | Dashboard | |
 | 9 | End-to-end scenarios, pilot | |
 

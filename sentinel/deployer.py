@@ -193,6 +193,12 @@ class Deployer:
             "AND f.id=(SELECT MAX(id) FROM fixes x WHERE x.ticket_id=f.ticket_id) ORDER BY f.id LIMIT 1").fetchone()
         if f is None:
             return
+        owner = self.gh.base.split("/repos/")[1].split("/")[0]
+        done = next((p for p in self.gh.get(f"/pulls?state=closed&head={owner}:{f['branch']}") if p.get("merged_at")), None)
+        if done:   # already merged through an earlier pull request: only check and ask the reporter
+            self.store.conn.execute("UPDATE fixes SET pr_number=? WHERE id=?", (done["number"], f["id"]))
+            self.store.set("pr_poll_at", "0")
+            return
         pr = self._pull_request(f["branch"], f"{f['code']}: {f['title']}",
                                 "Prepared and tested by BizDocs Sentinel. Goes live only with the owner's approval.")
         with self.store.tx() as conn:

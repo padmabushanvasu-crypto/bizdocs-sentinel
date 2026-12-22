@@ -90,7 +90,8 @@ class FakeGitHub:
                 r = parts[3:]
                 if r[:1] == ["pulls"] and len(r) == 1:
                     want = parse_qs(u.query)["head"][0].split(":")[1]
-                    return self._json([p for p in fake.prs if p["head"]["ref"] == want and p["state"] == "open"])
+                    state = parse_qs(u.query)["state"][0]
+                    return self._json([p for p in fake.prs if p["head"]["ref"] == want and p["state"] == state])
                 if r[:1] == ["pulls"]:
                     pr = fake.prs[int(r[1]) - 1]
                     if len(r) == 3:
@@ -174,7 +175,7 @@ class FakeGitHub:
         sha = self.git("commit-tree", tree, "-p", "main", "-m", pr["title"])
         self.git("update-ref", "refs/heads/main", sha)
         self.merges += 1
-        pr.update(merged=True, state="closed", merge_commit_sha=sha)
+        pr.update(merged=True, merged_at="2026-12-21T00:00:00Z", state="closed", merge_commit_sha=sha)
         return sha
 
     def results_zip(self, sha: str) -> bytes:
