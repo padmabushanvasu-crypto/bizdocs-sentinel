@@ -78,6 +78,8 @@ class ClaudeRunner:
             "--allowedTools", allowed,
             "--disallowedTools", blocked,
             "--append-system-prompt", system,
+            # The BizDocs repo is only data here: its hooks and MCP servers must never run on this server.
+            "--strict-mcp-config", "--settings", '{"disableAllHooks":true}',
         ]
         for d in add_dirs:
             cmd += ["--add-dir", str(d)]

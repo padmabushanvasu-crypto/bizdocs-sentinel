@@ -17,7 +17,7 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 3b–4 | Claude reads each draft (text, transcripts, screenshots) → ticket BD-0001, type, priority, duplicates, clarification questions | ✅ built (66 tests total) |
 | 5 | Read-only investigation of the BizDocs code → private report | ✅ built (77 tests total) |
 | 6 | Owner-requested fixes on `sentinel/*` branches, tested free on GitHub Actions, never merged | ✅ built (124 tests total) |
-| 7a | Conversational intake and inline buttons | ✅ built (158 tests total) |
+| 7a | Conversational intake and inline buttons | ✅ built (162 tests total) |
 | 7b | Approval bound to commit SHA, merge after approval | |
 | 8 | Dashboard, release path | |
 | 9 | End-to-end scenarios, pilot | |

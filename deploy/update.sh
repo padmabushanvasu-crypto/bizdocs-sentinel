@@ -3,6 +3,7 @@
 # Run as root: sentinel-update
 set -euo pipefail
 APP_DIR=/opt/bizdocs-sentinel
+DATA_DIR=/var/lib/bizdocs-sentinel
 [[ $EUID -eq 0 ]] || { echo "Run as root."; exit 1; }
 
 if [[ -z ${SENTINEL_UPDATE_STAGE2:-} ]]; then
@@ -15,6 +16,23 @@ if [[ -z ${SENTINEL_UPDATE_STAGE2:-} ]]; then
 fi
 before=${SENTINEL_BEFORE:-unknown}
 after=$(git -C "$APP_DIR" rev-parse --short HEAD)
+
+# A consistent copy of the database before the new version first opens it (the last 5 are kept).
+if [[ -f $DATA_DIR/sentinel.db && $before != "$after" ]]; then
+  install -d -m 700 "$DATA_DIR/backups"
+  backup="$DATA_DIR/backups/$(date +%Y%m%d-%H%M%S)-$before.db"
+  python3 - "$DATA_DIR/sentinel.db" "$backup" <<'PY'
+import sqlite3, sys
+src, dst = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
+src.backup(dst)
+assert dst.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+PY
+  chmod 600 "$backup"
+  echo "$before $backup" > "$DATA_DIR/backups/previous-version"
+  ls -1t "$DATA_DIR"/backups/2*.db | tail -n +6 | xargs -r rm -f
+  echo "Database copied to $backup"
+fi
+install -m 755 "$APP_DIR/deploy/rollback.sh" /usr/local/bin/sentinel-rollback
 
 # System packages the current version needs.
 missing=()
@@ -42,7 +60,6 @@ if systemctl is-active -q bizdocs-sentinel; then
   echo "Updated $before -> $after and running."
 else
   journalctl -u bizdocs-sentinel -n 30 --no-pager
-  echo "Service failed to start. Roll back with:"
-  echo "  git -C $APP_DIR reset --hard $before && systemctl restart bizdocs-sentinel"
+  echo "Service failed to start. Go back to the previous version with:  sentinel-rollback"
   exit 1
 fi
