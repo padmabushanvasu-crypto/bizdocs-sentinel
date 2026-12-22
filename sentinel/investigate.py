@@ -179,6 +179,7 @@ class Investigator:
         self.clock = clock
         self.proc = None
         self.current = None  # investigation row id
+        self.buttons = None  # set by the bot
         # A restart kills any running Claude process: put those back in the queue.
         self.store.conn.execute("UPDATE investigations SET status='queued' WHERE status='running'")
 
@@ -382,6 +383,11 @@ class Investigator:
         if admin:
             for chunk in split_message(self.report_text(t, row["repo_sha"], rep)):
                 self.store.enqueue(conn, "send", chat_id=admin, text=chunk)
+        if t["status"] in ("closed", "duplicate"):
+            return  # closed while it was being checked: the owner has the report, the group needs nothing
+        if self.buttons and rep["issue_type"] in ("code_bug", "business_rule") \
+                and rep["fix_layer"] in ("frontend", "both"):
+            self.buttons.ask_fix(conn, t, row["id"])
         first = conn.execute("SELECT message_id FROM messages WHERE thread_id=? ORDER BY sent_at, id LIMIT 1",
                              (t["thread_id"],)).fetchone()
         if first:

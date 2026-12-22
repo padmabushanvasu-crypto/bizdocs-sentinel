@@ -104,11 +104,22 @@ class TelegramAPI:
             params["offset"] = offset
         return self.call("getUpdates", params, timeout=timeout + 15)
 
-    def send_message(self, chat_id: int, text: str, reply_to: int | None = None) -> dict:
+    def send_message(self, chat_id: int, text: str, reply_to: int | None = None,
+                     reply_markup: dict | None = None) -> dict:
         params: dict[str, Any] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
         if reply_to:
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        if reply_markup:
+            params["reply_markup"] = reply_markup
         return self.call("sendMessage", params)
+
+    def edit_message(self, chat_id: int, message_id: int, text: str) -> None:
+        """Replace a message's text and remove its buttons."""
+        self.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text,
+                                      "link_preview_options": {"is_disabled": True}})
+
+    def answer_callback(self, callback_id: str, text: str = "", alert: bool = False) -> None:
+        self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text, "show_alert": alert})
 
     def leave_chat(self, chat_id: int) -> None:
         self.call("leaveChat", {"chat_id": chat_id})

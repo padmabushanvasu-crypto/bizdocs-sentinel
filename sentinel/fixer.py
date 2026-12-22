@@ -51,8 +51,9 @@ PROTECTED = [re.compile(p) for p in (
     r"^pnpm-lock\.yaml$", r"^\.github/", r"^\.claude/", r"(^|/)CLAUDE\.md$", r"^STOCK_[^/]*\.md$",
     r"^ERP-ENGINEERING-KNOWLEDGE/", r"(^|/)\.env", r"^vercel\.json$", r"^vite\.config\.",
     r"^vitest\.config\.", r"^tsconfig", r"^eslint\.config\.", r"^playwright", r"^index\.html$",
-    r"^public/", r"(^|/)node_modules/", r"^\.git",
+    r"^public/", r"(^|/)\.mcp\.json$", r"(^|/)node_modules/", r"^\.git",
 )]
+ALLOWED = re.compile(r"^(src|tests?|e2e)/")   # a fix may touch nothing else, whatever Claude was told
 TEST_FILE = re.compile(r"(\.test\.|\.spec\.|(^|/)__tests__/)")
 TSC_LINE = re.compile(r"^(?P<file>[^\s(][^(]*)\(\d+,\d+\): error (?P<code>TS\d+): (?P<msg>.*)$")
 
@@ -174,6 +175,8 @@ def guard_changes(raw: str, numstat: str) -> tuple[list[dict], list[str]]:
         for p in path_list:
             if any(rx.search(p) for rx in PROTECTED):
                 problems.append(f"touches protected file {p}")
+            elif not ALLOWED.match(p):
+                problems.append(f"touches a file outside src/: {p}")
         files[path] = {"path": path, "status": status[0], "added": 0, "removed": 0,
                        "test": bool(TEST_FILE.search(path))}
     for line in numstat.splitlines():

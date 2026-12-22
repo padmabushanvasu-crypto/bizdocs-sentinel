@@ -63,7 +63,7 @@ CREATE INDEX IF NOT EXISTS ix_audit_event ON audit_log(event);
 -- that caused them, sent afterwards, retried through internet outages.
 CREATE TABLE IF NOT EXISTS outbox (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    action      TEXT NOT NULL,          -- send | send_pin | leave
+    action      TEXT NOT NULL,          -- send | send_pin | leave | edit | answer
     params      TEXT NOT NULL,          -- JSON
     created_at  REAL NOT NULL,
     attempts    INTEGER NOT NULL DEFAULT 0,
@@ -211,6 +211,31 @@ CREATE TABLE IF NOT EXISTS fixes (
 );
 CREATE INDEX IF NOT EXISTS ix_fixes_status ON fixes(status, next_try_at);
 
+-- Phase 7a: questions with inline buttons.
+CREATE TABLE IF NOT EXISTS prompts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    token        TEXT NOT NULL,
+    kind         TEXT NOT NULL,      -- intake | pick | clarify | verify | decision | fix | confirm_close
+    chat_id      INTEGER NOT NULL,
+    message_id   INTEGER,            -- known once Telegram accepted the message
+    user_id      INTEGER,            -- who may answer (the administrator always may)
+    thread_id    INTEGER REFERENCES threads(id),
+    ticket_id    INTEGER REFERENCES tickets(id),
+    ref          INTEGER,            -- fix: the investigation it is based on
+    lang         TEXT NOT NULL DEFAULT 'en',
+    text         TEXT NOT NULL,
+    options      TEXT NOT NULL,      -- JSON [[value, label], ...]
+    per_row      INTEGER NOT NULL DEFAULT 1,
+    status       TEXT NOT NULL DEFAULT 'open',   -- open | answered | stale
+    answer       TEXT,
+    answer_label TEXT,
+    answered_by  INTEGER,
+    answered_at  REAL,
+    created_at   REAL NOT NULL,
+    expires_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_prompts_open ON prompts(status, expires_at);
+
 -- Messages the bot posted in the group, so a reply to the bot joins the right ticket.
 CREATE TABLE IF NOT EXISTS bot_messages (
     chat_id    INTEGER NOT NULL,
@@ -227,6 +252,8 @@ CREATE TABLE IF NOT EXISTS bot_messages (
 MIGRATIONS = [
     ("messages", "thread_id", "ALTER TABLE messages ADD COLUMN thread_id INTEGER REFERENCES threads(id)"),
     ("threads", "ai_attempts", "ALTER TABLE threads ADD COLUMN ai_attempts INTEGER NOT NULL DEFAULT 0"),
+    ("tickets", "resolution", "ALTER TABLE tickets ADD COLUMN resolution TEXT"),
+    ("tickets", "owner_approved", "ALTER TABLE tickets ADD COLUMN owner_approved INTEGER NOT NULL DEFAULT 0"),
     ("threads", "next_try_at", "ALTER TABLE threads ADD COLUMN next_try_at REAL NOT NULL DEFAULT 0"),
 ]
 
@@ -336,5 +363,5 @@ class Store:
     def count(self, table: str, where: str = "1=1", args: tuple = ()) -> int:
         assert table in {"messages", "audit_log", "updates_seen", "outbox", "attachments", "threads", "transcripts",
                          "tickets", "ticket_events", "bot_messages",
-                         "investigations", "api_usage", "fixes"}
+                         "investigations", "api_usage", "fixes", "prompts"}
         return self.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]

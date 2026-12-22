@@ -69,8 +69,8 @@ def assign_thread(conn: sqlite3.Connection, msg_row_id: int, window_sec: int) ->
     conn.execute(
         "UPDATE threads SET message_count=message_count+1, "
         "last_activity=MAX(last_activity, ?), "
-        "status=CASE WHEN status IN ('ready','triaged','ignored') THEN 'open' ELSE status END, "
-        "ready_at=CASE WHEN status IN ('ready','triaged','ignored') THEN NULL ELSE ready_at END "
+        "status=CASE WHEN status IN ('ready','triaged','ignored','awaiting_intake') THEN 'open' ELSE status END, "
+        "ready_at=CASE WHEN status IN ('ready','triaged','ignored','awaiting_intake') THEN NULL ELSE ready_at END "
         "WHERE id=?",
         (sent, tid),
     )

@@ -17,11 +17,33 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 3b–4 | Claude reads each draft (text, transcripts, screenshots) → ticket BD-0001, type, priority, duplicates, clarification questions | ✅ built (66 tests total) |
 | 5 | Read-only investigation of the BizDocs code → private report | ✅ built (77 tests total) |
 | 6 | Owner-requested fixes on `sentinel/*` branches, tested free on GitHub Actions, never merged | ✅ built (124 tests total) |
-| 7 | Approval buttons bound to commit SHA, merge after approval | |
+| 7a | Conversational intake and inline buttons | ✅ built (162 tests total) |
+| 7b | Approval bound to commit SHA, merge after approval | |
 | 8 | Dashboard, release path | |
 | 9 | End-to-end scenarios, pilot | |
 
-## Phase 6: fixes (only when the owner asks)
+## Phase 7a: conversational intake and buttons (v0.7.0)
+
+- Claude classifies each conversation: new issue, feature request, follow-up, extra evidence, clarification,
+  recurring issue, confirmation that it works, explanation of expected behaviour, general talk,
+  acknowledgment, or unclear. It also sees up to 15 surrounding group messages (last 6 hours, masked).
+- General talk and thanks: nothing is posted and no ticket is touched. A bare "ok" / "thanks" / 👍 does not
+  use a Claude run.
+- News about a ticket joins that ticket. If the ticket was solved in the last 30 days it is reopened. If it is
+  not clear which ticket is meant, the sender picks from a list.
+- Unclear, or under 40% confidence: one question with buttons (new issue / existing issue / general). No ticket
+  and no investigation until it is answered. It is asked once per conversation.
+- Clarification questions carry 2-4 answer buttons when the answers are predictable. Text and voice replies
+  always work too.
+- Owner buttons (private chat): go ahead / don't change for business-rule changes; prepare fix / don't change
+  after an investigation. "Prepare fix" is the same as `/fix`: it never merges.
+- `/done BD-0001` asks the reporter in the group whether the change works. Yes closes the ticket. No asks what
+  is wrong, and the reply starts a new investigation. `/close BD-0001` closes silently.
+- Only the person asked, or the owner, can answer. First tap wins. Buttons stop working after 7 days, when the
+  question is replaced, or when the ticket has moved on.
+- While Claude reads a message (up to 4 minutes on the small server) a tap is processed late, not lost.
+
+## Phase 6: fixes (when the owner asks)
 
 `/fix BD-0001 [note]` in the private chat with the bot. Needs a finished investigation.
 
