@@ -25,7 +25,7 @@ from .investigate import Investigator, RepoMirror
 from .fixer import Fixer
 from .claude_runner import ClaudeRunner
 from .stt import SarvamClient, Transcriber
-from . import usage
+from . import pilot, usage
 from .triage import Triage
 from .buttons import Buttons
 from .deployer import Deployer
@@ -52,6 +52,8 @@ ADMIN_HELP = (
     "/status – health and counters\n"
     "/stop – emergency stop: end Claude now, nothing merges or goes live\n"
     "/auto on|off – prepare low-risk fixes without asking (never puts them live)\n"
+    "/pilot – the live pilot: what is proven, what is missing · /pilot finish\n"
+    "/drill – harmless practice release · /drill bad – one that must be stopped\n"
     "/deploys – recent deployments\n"
     "/pause – stop processing (messages are still saved)\n"
     "/resume – resume processing\n"
@@ -94,7 +96,7 @@ class Sentinel:
         self.store = store
         self.api = api
         self.sleep = sleep
-        self.clock = clock
+        self.clock = store.clock = clock
         self.bot_id: int | None = None
         self.bot_username: str | None = None
         self.started_at = clock()
@@ -121,16 +123,18 @@ class Sentinel:
         inv_runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if runner is not None else None
         self.investigator = Investigator(
             store, cfg.data_dir, inv_runner,
-            RepoMirror(cfg.data_dir / "repos" / "bizdocs-V2", cfg.repo_url, cfg.repo_branch),
+            RepoMirror(cfg.work_root / "repos" / "bizdocs-V2", cfg.repo_url, cfg.repo_branch),
             cfg.investigations_daily, cfg.investigation_timeout_sec, self._notify_admin, clock=clock)
         fix_runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if runner is not None else None
         self.fixer = Fixer(store, cfg, fix_runner, self.investigator, self._notify_admin, clock=clock)
+        self.triage.work_root = self.investigator.work_root = cfg.work_root
         self.buttons = Buttons(store, self.fixer, clock=clock)
         self.triage.buttons = self.investigator.buttons = self.buttons
         self.deployer = Deployer(store, cfg, self.fixer, self.buttons, clock=clock)
         self.buttons.investigator, self.buttons.deployer = self.investigator, self.deployer
         self.buttons.save_owner_message = self._save_owner_message
         self.fixer.deployer = self.deployer
+        self.investigator.app_errors = self.deployer.sentry.for_case
         self._backfill()
 
     def _notify_admin(self, text: str) -> None:
@@ -276,7 +280,7 @@ class Sentinel:
         if uid is not None and uid == self.admin_id:
             if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
                        "report", "investigate", "usage", "fix", "fixes", "diff", "done", "close",
-                       "stop", "auto", "deploys"):
+                       "stop", "auto", "deploys", "pilot", "drill"):
                 self._admin_command(conn, msg["chat"]["id"], cmd, args)
             elif cmd or not self.buttons.owner_message(conn, msg):
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
@@ -352,12 +356,19 @@ class Sentinel:
             text = ("🛑 Stopped. Claude is being ended now, and nothing new starts, merges or goes live. Messages are "
                     "still saved. A change already merged finishes at Vercel. /resume continues where it was.")
         elif cmd == "auto":
+            if args.strip().lower() == "on" and pilot.active(self.store):
+                self.store.enqueue(conn, "send", chat_id=chat_id, text="Only after the live pilot. See /pilot.")
+                return
             if args.strip().lower() in ("on", "off"):
                 self.store.set("autofix", "1" if args.strip().lower() == "on" else "0", conn)
                 self.store.audit("autofix", self.admin_id, chat_id, args.strip().lower(), conn)
             text = ("Low-risk fixes are prepared without asking: "
-                    + ("ON" if self.store.get("autofix", "1") == "1" else "OFF")
+                    + ("ON" if self.store.get("autofix", "0") == "1" else "OFF")
                     + ". Going live always needs your approval. Change with /auto on or /auto off.")
+        elif cmd == "pilot" and chat_id == self.admin_id:
+            text = pilot.command(self.store, conn, args.strip().lower())
+        elif cmd == "drill" and chat_id == self.admin_id:
+            text = self.deployer.drill(conn, args.strip().lower() == "bad")
         elif cmd == "deploys":
             text = self.deployer.list_text()
         elif cmd == "pause":
@@ -563,7 +574,10 @@ class Sentinel:
         dep = self.deployer.active()
         ai += ("\nClaude runs today: " + (", ".join(f"{r['m']} {r['n']}" for r in runs) or "none")
                + "\nDeployment: " + (f"D{dep['id']} {dep['status'].replace('_', ' ')}" if dep else "none running")
-               + f" · low-risk fixes without asking: {'on' if self.store.get('autofix', '1') == '1' else 'off'}")
+               + f" · low-risk fixes without asking: {'on' if self.store.get('autofix', '0') == '1' else 'off'}"
+               + f"\nPilot: {'running' if pilot.active(self.store) else 'finished'}"
+               + f" · merges by: {'deploy app' if self.deployer.app else 'you, on GitHub'}"
+               + f" · app errors: {'Sentry' if self.deployer.sentry.enabled else 'not connected'}")
         return (
             f"BizDocs Sentinel v{VERSION}\n"
             f"Mode: {'⏸ paused' if self.paused else '▶️ running'} · {self.fixer.mode_text()}\n"

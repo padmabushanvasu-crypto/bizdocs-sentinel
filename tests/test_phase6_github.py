@@ -1,6 +1,7 @@
 """Phase 6 with checks on GitHub Actions: a fake GitHub API runs the stand-in checks like the real workflow."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import shutil
@@ -38,6 +39,12 @@ class FakeGitHub:
         self.live = None                # commit the pretend app serves
         self.app_down = False
         self.merges = 0
+        self.app_key = None             # public key file: the deploy app exists and main's rules are enforced
+        self.signed: dict[str, str] = {}   # commit -> state of sentinel/approval from the app
+        self.verdicts: dict[str, str] = {}  # commit -> conclusion; default success
+        self.smoke = "success"          # conclusion | none
+        self.stamp = True               # the page carries its commit
+        self.log: list[str] = []
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -58,7 +65,7 @@ class FakeGitHub:
                 parts = u.path.strip("/").split("/")
                 if u.path.startswith("/app"):
                     js = u.path.endswith(".js")
-                    body = (b"x" * 500 if js else (f'<div id="root"></div><script type="module" crossorigin '
+                    body = (b"x" * 500 if js else (f'<meta name="bizdocs-commit" content="{(fake.live or "0" * 40) if fake.stamp else ""}"><div id="root"></div><script type="module" crossorigin '
                             f'src="/assets/index-{(fake.live or "old")[:8]}.js"></script>').encode())
                     self.send_response(500 if fake.app_down else 200)
                     self.send_header("Content-Type", "application/javascript" if js else "text/html")
@@ -73,8 +80,17 @@ class FakeGitHub:
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                if u.path == "/repos/o/r/installation":
+                    return self._json({"id": 77} if fake.jwt_ok(self.headers["Authorization"]) else {}, 200)
                 if self.headers.get("Authorization") != "Bearer ghp_secret_test":
                     return self._json({"message": "Bad credentials"}, 401)
+                if u.path == "/repos/o/r/actions/runs" and "event=deployment_status" in u.query:
+                    sha = parse_qs(u.query)["head_sha"][0]
+                    rows = [{"id": 5, "path": ".github/workflows/sentinel-smoke.yml", "status": "completed", "conclusion": "skipped"}]
+                    if fake.smoke != "none":
+                        rows.append({"id": 6, "path": ".github/workflows/sentinel-smoke.yml", "status": "completed",
+                                     "conclusion": fake.smoke, "html_url": "https://github.com/o/r/actions/runs/6"})
+                    return self._json({"workflow_runs": rows if sha == fake.live else []})
                 if u.path == "/repos/o/r/actions/runs":
                     sha = parse_qs(u.query)["head_sha"][0]
                     ok = subprocess.run(["git", "-C", str(fake.origin), "cat-file", "-e", sha + "^{commit}"],
@@ -99,6 +115,16 @@ class FakeGitHub:
                         return self._json([{"filename": n} for n in out])
                     pr["head"]["sha"] = pr["head"]["sha"] if pr["merged"] else fake.git("rev-parse", pr["head"]["ref"])
                     return self._json(pr)
+                if r[:1] == ["commits"] and r[2:] == ["check-runs"]:
+                    c = fake.verdicts.get(r[1], "success")
+                    return self._json({"check_runs": [] if c == "none" else [
+                        {"id": 1, "name": "Sentinel verdict", "status": "completed", "conclusion": "success", "app": {"slug": "evil"}},
+                        {"id": 2, "name": "Sentinel verdict", "status": "completed", "conclusion": c, "app": {"slug": "github-actions"}}]})
+                if r == ["deployments"]:
+                    sha = parse_qs(u.query)["sha"][0]
+                    return self._json([{"id": 9, "sha": sha}] if sha == fake.live else [])
+                if r[:1] == ["deployments"]:
+                    return self._json([{"state": "success"}])
                 if r[:1] == ["commits"] and len(r) == 3:
                     st = fake.vercel.get(r[1], "success")
                     if st == "success" and r[1] == fake.git("rev-parse", "main"):
@@ -132,6 +158,22 @@ class FakeGitHub:
 
             def do_POST(self):
                 b, r = self._body(), self.path.strip("/").split("/")[3:]
+                who = self.headers["Authorization"]
+                if self.path == "/app/installations/77/access_tokens":
+                    assert b["repositories"] == ["r"] and set(b["permissions"]) == {"contents", "pull_requests", "statuses"}
+                    return self._json({"token": "ghs_app"} if fake.jwt_ok(who) else {}, 201 if fake.jwt_ok(who) else 401)
+                if r[:1] == ["statuses"]:
+                    if who == "Bearer ghs_app" and b["context"] == "sentinel/approval":   # the rule counts only the app's status
+                        fake.signed[r[1]] = b["state"]
+                    return self._json({}, 201)
+                if r == ["git", "trees"]:
+                    blob = subprocess.run(["git", "-C", str(fake.origin), "hash-object", "-w", "--stdin"], input=b["tree"][0]["content"],
+                                          capture_output=True, text=True, check=True).stdout.strip()
+                    env = {"GIT_INDEX_FILE": str(fake.origin / ".git" / "tmpidx"), "PATH": "/usr/bin:/bin"}
+                    for a in (["read-tree", b["base_tree"]], ["update-index", "--add", "--cacheinfo", f"100644,{blob},{b['tree'][0]['path']}"]):
+                        subprocess.run(["git", "-C", str(fake.origin), *a], env=env, check=True)
+                    return self._json({"sha": subprocess.run(["git", "-C", str(fake.origin), "write-tree"], env=env, check=True,
+                                                             capture_output=True, text=True).stdout.strip()}, 201)
                 if r == ["pulls"]:
                     fake.prs.append({"number": len(fake.prs) + 1, "state": "open", "merged": False,
                                      "merge_commit_sha": None, "html_url": f"https://github.com/o/r/pull/{len(fake.prs) + 1}",
@@ -155,6 +197,12 @@ class FakeGitHub:
                 pr = fake.prs[int(r[1]) - 1]
                 if b["sha"] != fake.git("rev-parse", pr["head"]["ref"]):
                     return self._json({"message": "Head branch was modified"}, 409)
+                if fake.app_key:
+                    fake.log.append(self.headers["Authorization"])
+                    if self.headers["Authorization"] != "Bearer ghs_app":
+                        return self._json({"message": "Repository rule violations found: cannot update this protected ref."}, 405)
+                    if fake.signed.get(b["sha"]) != "success" or fake.verdicts.get(b["sha"], "success") != "success":
+                        return self._json({"message": "Repository rule violations found: required status check"}, 405)
                 if fake.protected:
                     return self._json({"message": "Repository rule violations found"}, 405)
                 return self._json({"merged": True, "sha": fake.merge(pr["number"])})
@@ -166,6 +214,16 @@ class FakeGitHub:
     def git(self, *a) -> str:
         return subprocess.run(["git", "-C", str(self.origin), "-c", "user.name=t", "-c", "user.email=t@t", *a],
                               capture_output=True, text=True, check=True).stdout.strip()
+
+    def jwt_ok(self, header: str) -> bool:
+        """Check the app's signature for real, with its public key."""
+        head, body, sig = header.removeprefix("Bearer ").split(".")
+        raw = base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
+        f = self.origin.parent / "sig"
+        f.write_bytes(raw)
+        ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", self.app_key, "-signature", str(f)],
+                            input=f"{head}.{body}".encode(), capture_output=True).returncode == 0
+        return ok and json.loads(base64.urlsafe_b64decode(body + "=="))["iss"] == "1234"
 
     def merge(self, number: int) -> str:
         """A real squash merge on the origin repository."""

@@ -25,6 +25,15 @@ if [[ ${1:-} == --database ]]; then
   chown --reference="$DATA_DIR" "$DATA_DIR/sentinel.db"
 fi
 git -C "$APP_DIR" reset -q --hard "$prev"
+ETC=${SENTINEL_ETC_DIR:-/etc/bizdocs-sentinel}
+if [[ ! -f $APP_DIR/sentinel/claude_gate.py && -s $ETC/claude.env ]]; then
+  # That version runs Claude itself, so it needs the Claude login back in its own settings.
+  ( umask 077; { grep -vE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=' "$ETC/sentinel.env"; cat "$ETC/claude.env"; } > "$ETC/sentinel.env.new" )
+  mv "$ETC/sentinel.env.new" "$ETC/sentinel.env"
+fi
+UNITS=${SENTINEL_UNIT_DIR:-/etc/systemd/system}
+[[ -f $APP_DIR/deploy/bizdocs-sentinel.service ]] && install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" "$UNITS/bizdocs-sentinel.service"
+systemctl daemon-reload
 systemctl start bizdocs-sentinel
 sleep "${SENTINEL_WAIT:-3}"
 systemctl is-active -q bizdocs-sentinel || { journalctl -u bizdocs-sentinel -n 30 --no-pager; exit 1; }

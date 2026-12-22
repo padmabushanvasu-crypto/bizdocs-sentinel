@@ -48,6 +48,8 @@ fi
 
 bash "$APP_DIR/deploy/system-setup.sh"
 install -m 755 "$APP_DIR/deploy/sentinel-secret.sh" /usr/local/bin/sentinel-secret
+install -m 755 "$APP_DIR/deploy/selfcheck.sh" /usr/local/bin/sentinel-selfcheck
+install -m 755 "$APP_DIR/deploy/deploy-app-setup.sh" /usr/local/bin/sentinel-deploy-setup
 install -m 644 "$APP_DIR/deploy/bizdocs-sentinel.service" /etc/systemd/system/bizdocs-sentinel.service
 install -m 755 "$APP_DIR/deploy/sentinel-usage.sh" /usr/local/bin/sentinel-usage
 install -m 644 "$APP_DIR/deploy/bizdocs-usage-api.service" /etc/systemd/system/bizdocs-usage-api.service
@@ -57,7 +59,8 @@ if [[ -f /etc/bizdocs-sentinel/usage-api.env ]]; then systemctl restart bizdocs-
 systemctl restart bizdocs-sentinel
 sleep 3
 if systemctl is-active -q bizdocs-sentinel; then
-  echo "Updated $before -> $after and running."
+  echo "Updated $before -> $after and running. Checking this server (about a minute)..."
+  /usr/local/bin/sentinel-selfcheck || true
 else
   journalctl -u bizdocs-sentinel -n 30 --no-pager
   echo "Service failed to start. Go back to the previous version with:  sentinel-rollback"

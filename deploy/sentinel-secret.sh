@@ -7,7 +7,7 @@ set -euo pipefail
 ENV_FILE=/etc/bizdocs-sentinel/sentinel.env
 SVC=bizdocs-sentinel
 
-SECRETS="SARVAM_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GITHUB_TOKEN"
+SECRETS="SARVAM_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY GITHUB_TOKEN SENTRY_TOKEN"
 SETTINGS="SENTINEL_STT_MONTHLY_MINUTES SENTINEL_AI_DAILY_RUNS SENTINEL_STORAGE_CAP_MB SENTINEL_THREAD_WINDOW_SEC SENTINEL_THREAD_QUIET_SEC SENTINEL_INVESTIGATIONS_DAILY SENTINEL_FIXES_DAILY SENTINEL_FIX_TIMEOUT_SEC"
 
 say()  { printf '\033[1;34m%s\033[0m\n' "$*"; }
@@ -24,6 +24,8 @@ fi
 is_secret=0; allowed=0
 for n in $SECRETS; do [[ $n == "$NAME" ]] && is_secret=1 && allowed=1; done
 for n in $SETTINGS; do [[ $n == "$NAME" ]] && allowed=1; done
+# The Claude login belongs to the isolated Claude user, not to Sentinel.
+[[ $NAME == CLAUDE_CODE_OAUTH_TOKEN || $NAME == ANTHROPIC_API_KEY ]] && ENV_FILE=/etc/bizdocs-sentinel/claude.env
 [[ $allowed -eq 1 ]] || fail "$NAME is not a Sentinel key or setting."
 
 if [[ $is_secret -eq 1 ]]; then
@@ -69,8 +71,8 @@ if [[ $NAME == CLAUDE_CODE_OAUTH_TOKEN ]]; then
     echo "Claude Code is not installed yet; run sentinel-update first. Saving the token anyway."
   else
     # exported (not passed as an argument) so the token never appears in the process list
-    check=$(cd /tmp && export CLAUDE_CODE_OAUTH_TOKEN="$VALUE" HOME=/var/lib/bizdocs-sentinel DISABLE_AUTOUPDATER=1 \
-            && timeout 120 runuser -u sentinel -- claude -p "Reply with the single word OK" \
+    check=$(cd /tmp && export CLAUDE_CODE_OAUTH_TOKEN="$VALUE" HOME=/var/lib/bizdocs-claude DISABLE_AUTOUPDATER=1 \
+            && timeout 120 runuser -u sentinel-claude -- claude -p "Reply with the single word OK" \
             --max-turns 1 --disallowedTools "Bash,Edit,Write,WebFetch,WebSearch" 2>&1 | tail -3 || true)
     if grep -qi "ok" <<<"$check" && ! grep -qiE "invalid|login|unauthor|error" <<<"$check"; then
       say "✅ Claude accepted the token."

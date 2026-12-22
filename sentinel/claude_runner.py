@@ -27,7 +27,7 @@ BLOCKED_TOOLS = ("Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task
 FIX_BLOCKED_TOOLS = ("Bash,NotebookEdit,WebFetch,WebSearch,Task,Agent,TodoWrite,KillShell,BashOutput,"
                      "Monitor,AskUserQuestion")
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-            "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY")
+            "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SENTINEL_CLAUDE_SOCKET")
 AUTH_HINTS = ("invalid api key", "please run /login", "not logged in", "authentication",
               "oauth token", "unauthorized", "401", "credit balance")
 
@@ -64,7 +64,7 @@ class ClaudeRunner:
         env = os.environ
         has_auth = env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY") \
             or self.extra_env.get("CLAUDE_CODE_OAUTH_TOKEN") or self.extra_env.get("ANTHROPIC_API_KEY")
-        if not has_auth:
+        if not has_auth and env.get("SENTINEL_CLAUDE_ISOLATED") != "1":
             return False
         try:
             subprocess.run([self.binary, "--version"], capture_output=True, timeout=30, check=True)

@@ -9,3 +9,4 @@ gnupg
 # Phase 6: build and test BizDocs fixes
 nodejs
 npm
+openssl

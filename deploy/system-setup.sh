@@ -17,6 +17,34 @@ if (( mem_kb < 3800000 )) && [[ -z $(swapon --show --noheadings) ]]; then
   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
+# ---- separate Linux user for Claude ---------------------------------------------
+ETC=${SENTINEL_ETC_DIR:-/etc/bizdocs-sentinel}
+getent group sentinel-work >/dev/null || groupadd --system sentinel-work
+id sentinel-claude >/dev/null 2>&1 || \
+  useradd --system --home /var/lib/bizdocs-claude --shell /usr/sbin/nologin sentinel-claude
+usermod -aG sentinel-work sentinel
+usermod -aG sentinel-work sentinel-claude
+install -d -o sentinel-claude -g sentinel-claude -m 700 /var/lib/bizdocs-claude
+install -d -o sentinel -g sentinel-work -m 2750 /var/lib/bizdocs-work
+# The Claude login moves out of Sentinel's own settings.
+( umask 077
+  touch "$ETC/claude.env"
+  if grep -qE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=' "$ETC/sentinel.env" 2>/dev/null; then
+    grep -E '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=' "$ETC/sentinel.env" > "$ETC/claude.env.new"
+    mv "$ETC/claude.env.new" "$ETC/claude.env"
+    grep -vE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=' "$ETC/sentinel.env" > "$ETC/sentinel.env.new" || true
+    mv "$ETC/sentinel.env.new" "$ETC/sentinel.env"
+  fi )
+HERE=$(cd "$(dirname "$0")" && pwd)
+printf '#!/bin/sh\nexec /usr/bin/python3 -I %s/sentinel/claude_client.py "$@"\n' "$(dirname "$HERE")" > /usr/local/bin/sentinel-claude
+chmod 755 /usr/local/bin/sentinel-claude
+if [[ -z ${SENTINEL_TEST:-} ]]; then
+  install -m 644 "$HERE/bizdocs-claude.socket" "$HERE/bizdocs-claude@.service" /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable -q --now bizdocs-claude.socket
+fi
+[[ ${SENTINEL_TEST:-} == users ]] && exit 0
+
 # ---- Claude Code --------------------------------------------------------------
 if ! command -v claude >/dev/null 2>&1; then
   echo "Installing Claude Code (Anthropic's signed package, stable channel)"

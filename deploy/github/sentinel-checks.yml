@@ -1,7 +1,7 @@
-# BizDocs Sentinel — free checks for fix branches.
-# Copy to bizdocs-V2 as .github/workflows/sentinel-checks.yml (on main).
-# Runs only for sentinel/** branches, never for main, so it does not affect Vercel production deploys.
-# Sentinel's safety guard blocks any fix from editing .github/, so a fix cannot change these checks.
+# BizDocs Sentinel: free, independent checks for fix branches (public repo, standard runners).
+# Runs only for sentinel/** branches. main's ruleset requires "Sentinel verdict", so GitHub itself refuses
+# to merge a fix that fails it. Sentinel's account cannot change this file (its token has no workflow
+# permission), and the verdict script is always taken from main, never from the fix.
 name: Sentinel checks
 
 on:
@@ -17,8 +17,11 @@ concurrency:
 
 jobs:
   checks:
+    name: Sentinel verdict
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      UNDO: ${{ startsWith(github.ref_name, 'sentinel/undo-') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,14 +29,17 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-node@v4
+        if: env.UNDO != 'true'
         with:
           node-version: 22
           cache: npm
 
       - name: Install
+        if: env.UNDO != 'true'
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Tests, type check and build (fix branch and main)
+        if: env.UNDO != 'true'
         env:
           CI: '1'
           NODE_OPTIONS: --max-old-space-size=6144
@@ -48,14 +54,27 @@ jobs:
           check build npm run build
           BASE=$(git merge-base HEAD "origin/$DEFAULT_BRANCH")
           echo "$BASE" > "$OUT/base_sha"
-          git -c advice.detachedHead=false checkout -q "$BASE"
+          git -c advice.detachedHead=false checkout -qf "$BASE"
           check base_tests npm test
           check base_types npx --no-install tsc --noEmit -p tsconfig.app.json
           exit 0
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.UNDO != 'true'
         with:
           name: sentinel-results
           path: ${{ runner.temp }}/out/
           retention-days: 7
+
+      - name: Verdict
+        env:
+          BRANCH: ${{ github.ref_name }}
+          MAIN: origin/${{ github.event.repository.default_branch }}
+        run: |
+          SCRIPT="$RUNNER_TEMP/verdict.mjs"
+          if git cat-file -e "$MAIN:.github/sentinel/verdict.mjs" 2>/dev/null; then
+            git show "$MAIN:.github/sentinel/verdict.mjs" > "$SCRIPT"
+          else   # only until this file is on main for the first time
+            git show "$GITHUB_SHA:.github/sentinel/verdict.mjs" > "$SCRIPT"
+          fi
+          node "$SCRIPT" "$RUNNER_TEMP/out" "$BRANCH" "$GITHUB_SHA" "$MAIN"

@@ -200,7 +200,7 @@ class Triage:
     def __init__(self, store, data_dir: Path, runner: ClaudeRunner | None, daily_runs: int,
                  notify_admin, clock=time.time, light_model: str | None = None):
         self.store = store
-        self.data_dir = Path(data_dir)
+        self.data_dir = self.work_root = Path(data_dir)
         self.runner = runner
         self.daily_runs = daily_runs
         self.notify_admin = notify_admin
@@ -345,7 +345,7 @@ class Triage:
                                     "are saved and will be processed tomorrow. Raise SENTINEL_AI_DAILY_RUNS to change it.")
             return False
 
-        workdir = self.data_dir / "work" / f"triage-{thread['id']}-{int(self.clock())}"
+        workdir = self.work_root / "work" / f"triage-{thread['id']}-{int(self.clock())}"
         workdir.mkdir(parents=True, exist_ok=True)
         try:
             case, stats = self.build_case(thread["id"], workdir)

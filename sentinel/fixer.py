@@ -207,7 +207,7 @@ class FixJob:
         self.runner = runner
         self.cfg = cfg
         self.data_dir = Path(data_dir)
-        self.base = self.data_dir / "repos" / "bizdocs-V2-fix"
+        self.base = cfg.work_root / "repos" / "bizdocs-V2-fix"
         self.work = Path(spec["work_dir"])
         self.tree = self.work / "tree"
         self.deadline = time.time() + cfg.fix_timeout_sec
@@ -239,6 +239,18 @@ class FixJob:
             raise RuntimeError(f"git {args[0]} failed: {(proc.stderr or proc.stdout).strip()[-300:]}")
         return proc.stdout.strip()
 
+    def _tree(self, *args, env_extra: dict | None = None, timeout: int = 300) -> str:
+        """git in the fix's working copy. The repository folder is named outright and never looked up through the
+        copy's own `.git` file: Claude can write in the copy, and must not be able to point git elsewhere."""
+        return self._git(*args, cwd=self.tree, timeout=timeout, env_extra={
+            **(env_extra or {}), "GIT_DIR": str(self.base / ".git" / "worktrees" / self.tree.name),
+            "GIT_WORK_TREE": str(self.tree)})
+
+    def _share(self) -> None:
+        """Let the isolated Claude user edit the working copy (and only that)."""
+        if self.cfg.work_dir:
+            subprocess.run(["chmod", "-R", "g+rwX", str(self.tree)], check=True, capture_output=True, timeout=120)
+
     def _check_env(self) -> dict:
         """Environment for npm and the checks: no Sentinel keys at all."""
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
@@ -268,12 +280,12 @@ class FixJob:
             self._git("clone", "--depth", "1", "--branch", branch, url, str(self.base), timeout=900)
         else:
             self._git("-C", str(self.base), "fetch", "--depth", "1", "origin", branch, timeout=600)
-        self._git("-C", str(self.base), "worktree", "prune")
         shutil.rmtree(self.work, ignore_errors=True)
+        self._git("-C", str(self.base), "worktree", "prune")
         self.work.mkdir(parents=True)
         self._git("-C", str(self.base), "worktree", "add", "-B", self.spec["branch"], str(self.tree),
                   f"origin/{branch}")
-        return self._git("-C", str(self.tree), "rev-parse", "HEAD")
+        return self._tree("rev-parse", "HEAD")
 
     def install(self) -> None:
         if not (self.tree / "package.json").exists():
@@ -340,17 +352,17 @@ class FixJob:
 
     def stage(self) -> tuple[list[dict], list[str], str]:
         # .gitignore keeps node_modules/dist out; the guard rejects them if a repo ever stops ignoring them.
-        self._git("-C", str(self.tree), "add", "-A")
-        raw = self._git("-C", str(self.tree), "diff", "--cached", "--raw", "-M")
-        num = self._git("-C", str(self.tree), "diff", "--cached", "--numstat", "-M")
+        self._tree("add", "-A")
+        raw = self._tree("diff", "--cached", "--raw", "-M")
+        num = self._tree("diff", "--cached", "--numstat", "-M")
         files, problems = guard_changes(raw, num)
-        diff = self._git("-C", str(self.tree), "diff", "--cached", "-M") if files else ""
+        diff = self._tree("diff", "--cached", "-M") if files else ""
         return files, problems, diff
 
     def tidy(self) -> None:
         """Drop anything the checks wrote; keep the staged change."""
-        self._git("-C", str(self.tree), "checkout", "--", ".")
-        self._git("-C", str(self.tree), "clean", "-fdq", "-e", "node_modules")
+        self._tree("checkout", "--", ".")
+        self._tree("clean", "-fdq", "-e", "node_modules")
 
     def claude(self, instruction: str, stdin_text: str, turns: int) -> dict:
         res = self.runner.run(instruction, stdin_text, FIX_SYSTEM, FIX_SCHEMA, self.tree,
@@ -365,18 +377,18 @@ class FixJob:
         """Put the earlier version of this fix into the fresh working copy. False if main has moved too far."""
         p = self.spec["parent"]
         try:
-            self._git("-C", str(self.tree), "fetch", "--depth", "50", self.cfg.repo_url, p["head_sha"], timeout=300)
-            self._git("-C", str(self.tree), "fetch", "--depth", "1", self.cfg.repo_url, p["base_sha"], timeout=300)
+            self._tree("fetch", "--depth", "50", self.cfg.repo_url, p["head_sha"], timeout=300)
+            self._tree("fetch", "--depth", "1", self.cfg.repo_url, p["base_sha"], timeout=300)
             patch = self.work / "parent.patch"
-            self._git("-C", str(self.tree), "diff", "--binary", "--full-index", f"--output={patch}", p["base_sha"],
+            self._tree("diff", "--binary", "--full-index", f"--output={patch}", p["base_sha"],
                       p["head_sha"])
-            self._git("-C", str(self.tree), "apply", "--3way", "--index", str(patch))
+            self._tree("apply", "--3way", "--index", str(patch))
             return True
         except RuntimeError as e:
             if "stopped by the owner" in str(e):
                 raise
             self._note(f"earlier change does not apply: {str(e)[:120]}")
-            self._git("-C", str(self.tree), "reset", "-q", "--hard")
+            self._tree("reset", "-q", "--hard")
             return False
 
     def first_round(self, stdin: str) -> dict:
@@ -384,6 +396,7 @@ class FixJob:
         applied = self.apply_parent() if parent else False
         if mode == "refresh" and applied:
             return parent["output"]          # same change on the current main: only the checks run again
+        self._share()
         instruction = INSTRUCTION
         if parent:
             instruction = REWORK_INSTRUCTION
@@ -426,7 +439,7 @@ class FixJob:
             return False
         # A leftover sentinel branch with the same name (from a crashed run) may be replaced.
         ref = f"{'+' if force else ''}HEAD:refs/heads/{branch}"
-        self._git("-C", str(self.tree), "push", "--no-verify", self.cfg.repo_url, ref, env_extra=extra,
+        self._tree("push", "--no-verify", self.cfg.repo_url, ref, env_extra=extra,
                   timeout=600)
         return True
 
@@ -436,7 +449,7 @@ class FixJob:
             branch = self._safe_branch()
             extra = self._push_env()
             if extra is not None:
-                self._git("-C", str(self.tree), "push", "--no-verify", self.cfg.repo_url,
+                self._tree("push", "--no-verify", self.cfg.repo_url,
                           f":refs/heads/{branch}", env_extra=extra, timeout=300)
         except (RuntimeError, OSError, subprocess.SubprocessError):
             log.warning("could not delete branch %s", self.spec.get("branch"))
@@ -470,8 +483,8 @@ class FixJob:
         body = (f"{self.spec['code']} — {self.spec['title']}\n\nPrepared by BizDocs Sentinel from "
                 f"investigation #{self.spec['investigation_id']}. Not approved; do not merge without the "
                 f"owner's approval.")
-        self._git("-C", str(self.tree), "commit", "-q", "--no-verify", "-m", msg, "-m", body)
-        return self._git("-C", str(self.tree), "rev-parse", "HEAD")
+        self._tree("commit", "-q", "--no-verify", "-m", msg, "-m", body)
+        return self._tree("rev-parse", "HEAD")
 
     @staticmethod
     def _summary(now: dict, build_default: str) -> dict:
@@ -572,10 +585,10 @@ class FixJob:
 
     def branch_change(self, base_sha: str) -> tuple[list[dict], str]:
         """All changes on the branch (both rounds) compared with main."""
-        raw = self._git("-C", str(self.tree), "diff", "--raw", "-M", base_sha, "HEAD")
-        num = self._git("-C", str(self.tree), "diff", "--numstat", "-M", base_sha, "HEAD")
+        raw = self._tree("diff", "--raw", "-M", base_sha, "HEAD")
+        num = self._tree("diff", "--numstat", "-M", base_sha, "HEAD")
         files, _ = guard_changes(raw, num)
-        return files, self._git("-C", str(self.tree), "diff", "-M", base_sha, "HEAD")
+        return files, self._tree("diff", "-M", base_sha, "HEAD")
 
 
 def checks_mode(cfg) -> str:
@@ -718,7 +731,7 @@ class Fixer:
         self.job: FixJob | None = None
         self.deployer = None   # set by the bot
         self.store.conn.execute("UPDATE fixes SET status='queued', interrupted=1 WHERE status='running'")
-        shutil.rmtree(Path(cfg.data_dir) / "work" / "fixes", ignore_errors=True)
+        shutil.rmtree(cfg.work_root / "work" / "fixes", ignore_errors=True)
 
     @property
     def enabled(self) -> bool:
@@ -884,8 +897,8 @@ class Fixer:
 
     def _start(self, row) -> None:
         fid = row["id"]
-        work = Path(self.cfg.data_dir) / "work" / "fixes" / f"fix-{row['code'].lower()}"
-        files = Path(self.cfg.data_dir) / "work" / "fixes" / f"files-{fid}"
+        work = self.cfg.work_root / "work" / "fixes" / f"fix-{row['code'].lower()}"
+        files = self.cfg.work_root / "work" / "fixes" / f"files-{fid}"
         shutil.rmtree(files, ignore_errors=True)
         files.mkdir(parents=True)
         inv = self.store.conn.execute("SELECT * FROM investigations WHERE id=?", (row["investigation_id"],)).fetchone()

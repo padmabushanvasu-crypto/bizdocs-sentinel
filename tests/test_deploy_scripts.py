@@ -68,6 +68,17 @@ class Rollback(unittest.TestCase):
         self.assertEqual((self.git("rev-parse", "--short", "HEAD"), self.value()), (self.old, "after"))
         self.assertIn("stop bizdocs-sentinel", self.log.read_text())
 
+    def test_going_back_before_isolation_returns_the_claude_login(self):
+        etc = self.data / "etc"
+        etc.mkdir()
+        (etc / "sentinel.env").write_text("TELEGRAM_BOT_TOKEN=1\n")
+        (etc / "claude.env").write_text("CLAUDE_CODE_OAUTH_TOKEN=x\n")
+        self.env["SENTINEL_ETC_DIR"] = str(etc)
+        self.backup()
+        self.assertEqual(self.rollback().returncode, 0)
+        self.assertEqual((etc / "sentinel.env").read_text(), "TELEGRAM_BOT_TOKEN=1\nCLAUDE_CODE_OAUTH_TOKEN=x\n")
+        self.assertEqual((etc / "sentinel.env").stat().st_mode & 0o777, 0o600)
+
     def test_with_database(self):
         self.backup(), self.change()
         r = self.rollback("--database")

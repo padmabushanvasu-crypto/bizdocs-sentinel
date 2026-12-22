@@ -245,12 +245,15 @@ CREATE TABLE IF NOT EXISTS deployments (
     head_sha      TEXT NOT NULL,
     pr_number     INTEGER NOT NULL,
     branch        TEXT NOT NULL,
-    status        TEXT NOT NULL,     -- approved | merging | owner_merge | building | checking | verified | ...
+    status        TEXT NOT NULL,     -- approved | merging | owner_merge | building | checking | smoking | verified | ...
     approved_by   INTEGER,
     approved_at   REAL,
     rollback_sha  TEXT,              -- main before the merge
     merge_sha     TEXT,
     before_bundle TEXT,
+    signed        INTEGER NOT NULL DEFAULT 0,   -- the approval was posted to GitHub for this commit
+    note          TEXT,                          -- what could not be verified
+    errors_at     REAL,                          -- when new app errors were looked up afterwards
     attempts      INTEGER NOT NULL DEFAULT 0,
     next_at       REAL NOT NULL DEFAULT 0,
     error         TEXT,
@@ -260,7 +263,7 @@ CREATE TABLE IF NOT EXISTS deployments (
 );
 -- The same commit can never be deployed twice at once.
 CREATE UNIQUE INDEX IF NOT EXISTS ix_deploy_once ON deployments(head_sha)
-    WHERE status IN ('approved','merging','owner_merge','building','checking','verified');
+    WHERE status IN ('approved','merging','owner_merge','building','checking','smoking','verified');
 
 CREATE TABLE IF NOT EXISTS claude_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, kind TEXT NOT NULL, model TEXT, turns INTEGER
@@ -306,6 +309,7 @@ MIGRATIONS = [
 class Store:
     def __init__(self, path: Path | str):
         self.path = str(path)
+        self.clock = time.time
         self.conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -372,7 +376,7 @@ class Store:
             detail = json.dumps(detail, ensure_ascii=False)
         (conn or self.conn).execute(
             "INSERT INTO audit_log(ts,event,actor_id,chat_id,detail) VALUES(?,?,?,?,?)",
-            (time.time(), event, actor_id, chat_id, detail),
+            (self.clock(), event, actor_id, chat_id, detail),
         )
 
     # ---- messages -------------------------------------------------------

@@ -26,6 +26,7 @@ class Flow(g6.Phase6GitHub):
     def setUp(self):
         super().setUp()
         self.store.set("autofix", "1")
+        self.store.set("pilot", "off")     # the pilot's own rules are tested below
         self.write("inv_answer.json", inv_answer(**LOW, recommendation="Fix it.", alternatives="Hide the column.",
                                                  side_effects="None expected."))
 
@@ -305,14 +306,15 @@ class Flow(g6.Phase6GitHub):
 
     def test_old_version_still_served_is_not_called_live(self):
         self.ready_to_deploy()
-        self.gh.live = "x"
-        type(self.gh).live = property(lambda s: "frozen00", lambda s, v: None)
+        self.gh.stamp = False
+        self.gh.git("log", "-1")
+        real = health = __import__("sentinel.deployer", fromlist=["x"])
+        fetch, real.health = real.health, lambda url: (True, "/assets/index-same.js", "", "")
         try:
-            self.gh.__dict__.pop("live", None)
             self.tap(ADMIN, "Approve and put live")
             self.go(14)
         finally:
-            del type(self.gh).live
+            health.health = fetch
         self.assertEqual(self.dep()["status"], "not_verified")
         self.assertNotIn("Idhu ippo live", self.group())
 
@@ -512,6 +514,187 @@ class Flow(g6.Phase6GitHub):
             self.assertNotIn("ghp_secret_test", json.dumps(c))
 
 
+class Release(Flow):
+    """With the owner's deploy app and main's rules enforced, as on the real repository."""
+
+    def setUp(self):
+        super().setUp()
+        key, pub = str(self.origin.parent / "app.pem"), str(self.origin.parent / "app.pub")
+        subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True, capture_output=True)
+        subprocess.run(["openssl", "rsa", "-in", key, "-pubout", "-out", pub], check=True, capture_output=True)
+        self.gh.app_key = pub
+        self.cfg = Config(**{**self.cfg.__dict__, "deploy_app_id": "1234", "deploy_key": key})
+        self.make_bot()
+
+    def test_one_tap_signs_exactly_this_commit_and_merges(self):
+        self.ready_to_deploy()
+        self.assertEqual(self.gh.signed, {})
+        head = self.store.conn.execute("SELECT head_sha FROM fixes").fetchone()[0]
+        self.tap(ADMIN, "Approve and put live")
+        self.go()
+        self.assertEqual(self.dep()["status"], "verified", self.dep()["error"])
+        self.assertEqual(self.gh.signed, {head: "success"})
+        self.assertEqual(self.gh.log, ["Bearer ghs_app"])
+        self.assertIn("separate question", self.private())
+
+    def test_branch_account_cannot_merge_or_approve(self):
+        self.ready_to_deploy()
+        gh = self.bot.deployer.gh
+        head = self.store.conn.execute("SELECT head_sha FROM fixes").fetchone()[0]
+        gh.call("POST", f"/statuses/{head}", {"state": "success", "context": "sentinel/approval"})
+        self.assertEqual(gh.call("PUT", "/pulls/1/merge", {"sha": head})[0], 405)
+        self.assertEqual((self.gh.signed, self.gh.merges), ({}, 0))
+
+    def test_app_without_approval_is_refused_by_github(self):
+        self.ready_to_deploy()
+        head = self.store.conn.execute("SELECT head_sha FROM fixes").fetchone()[0]
+        self.assertEqual(self.bot.deployer.app.call("PUT", "/pulls/1/merge", {"sha": head})[0], 405)
+
+    def test_githubs_verdict_wins_over_sentinels(self):
+        self.ready_to_deploy()
+        head = self.store.conn.execute("SELECT head_sha FROM fixes").fetchone()[0]
+        self.gh.verdicts[head] = "failure"
+        self.tap(ADMIN, "Approve and put live")
+        self.go()
+        self.assertEqual((self.dep()["status"], self.gh.signed, self.gh.merges), ("blocked", {}, 0))
+
+    def test_missing_verdict_waits_then_refuses(self):
+        self.ready_to_deploy()
+        self.gh.verdicts[self.store.conn.execute("SELECT head_sha FROM fixes").fetchone()[0]] = "none"
+        self.tap(ADMIN, "Approve and put live")
+        self.go(3)
+        self.assertEqual(self.dep()["status"], "approved")
+        self.go(4, 1200)
+        self.assertEqual((self.dep()["status"], self.gh.merges), ("blocked", 0))
+
+    def test_approval_expires_after_a_day(self):
+        self.ready_to_deploy()
+        self.tap(ADMIN, "Approve and put live")
+        self.owner("/stop")
+        self.go(1)
+        self.clock.t += 90000
+        self.owner("/resume")
+        self.go(4)
+        self.assertEqual(self.store.conn.execute("SELECT status FROM deployments").fetchone()[0], "expired")
+        self.assertEqual((self.gh.merges, self.gh.signed), (0, {}))
+        self.tap(ADMIN, "Approve and put live")       # asked again, and a new approval works
+        self.go()
+        self.assertEqual(self.dep()["status"], "verified")
+
+    def test_failed_browser_test_offers_undo_and_is_not_called_solved(self):
+        self.ready_to_deploy()
+        self.gh.smoke = "failure"
+        self.tap(ADMIN, "Approve and put live")
+        self.go(14)
+        self.assertEqual(self.dep()["status"], "unhealthy")
+        self.assertNotIn("Idhu ippo live", self.group())
+        self.gh.smoke = "success"
+        self.tap(ADMIN, "Undo it")
+        self.go(14)
+        self.assertEqual((self.dep()["kind"], self.dep()["status"]), ("rollback", "verified"))
+
+    def test_missing_browser_test_is_said_openly(self):
+        self.ready_to_deploy()
+        self.gh.smoke = "none"
+        self.tap(ADMIN, "Approve and put live")
+        self.go(16, 100)
+        self.assertEqual(self.dep()["status"], "verified")
+        self.assertIn("gave no result", self.private())
+
+    def test_wrong_commit_served_is_noticed(self):
+        self.ready_to_deploy()
+        mod = __import__("sentinel.deployer", fromlist=["x"])
+        real, mod.health = mod.health, lambda url: (True, f"/a-{self.clock.t}.js", "f" * 40, "")
+        try:
+            self.tap(ADMIN, "Approve and put live")
+            self.go(14)
+        finally:
+            mod.health = real
+        self.assertEqual(self.dep()["status"], "not_verified")
+
+    def test_drill_then_undo(self):
+        self.owner("/drill")
+        self.go(3)
+        self.tap(ADMIN, "Approve and put live")
+        self.go()
+        self.assertIn("Sentinel release drill", self.gh.git("show", "main:src/sentinel-drill.txt"))
+        self.tap(ADMIN, "Undo it")
+        self.go()
+        self.assertEqual(self.dep()["status"], "verified")
+        self.assertEqual(self.gh.git("rev-parse", "main^{tree}"), self.gh.git("rev-parse", self.main_sha + "^{tree}"))
+        self.assertEqual((self.ticket()["status"], self.group(), self.store.count("investigations")), ("closed", "", 0))
+
+    def test_bad_drill_is_stopped(self):
+        self.owner("/drill bad")
+        self.go(3)
+        self.gh.verdicts[self.store.conn.execute("SELECT head_sha FROM fixes").fetchone()[0]] = "failure"
+        self.tap(ADMIN, "Approve and put live")
+        self.go()
+        self.assertEqual((self.dep()["status"], self.gh.merges), ("blocked", 0))
+        self.assertTrue(dict(__import__("sentinel.pilot", fromlist=["x"]).results(self.store))["Bad release stopped (/drill bad)"])
+
+    def test_pilot_asks_first_and_cannot_be_skipped(self):
+        self.store.set("pilot", "on")
+        self.owner("/auto on")
+        self.owner("/pilot finish")
+        self.assertIn("cannot finish yet", self.private())
+        self.post(EMPLOYEE, "GRN page open aagala")
+        self.go()
+        self.assertEqual(self.store.count("fixes"), 0)
+        self.tap(ADMIN, "Prepare fix")
+        self.go()
+        self.assertEqual(self.ticket()["status"], "fix_ready")
+
+    def test_pilot_answer_to_employee_needs_a_tap(self):
+        self.store.set("pilot", "on")
+        self.write("inv_answer.json", inv_answer(issue_type="user_error", fix_layer="none", reporter_answer="First QC confirm pannunga."))
+        self.post(EMPLOYEE, "GRN open aagala")
+        self.go()
+        self.assertNotIn("First QC", self.group())
+        self.tap(ADMIN, "Send this answer")
+        self.assertIn("First QC", self.group())
+
+    def test_pilot_evidence_is_collected_by_itself(self):
+        self.store.set("pilot", "on")
+        res = dict(__import__("sentinel.pilot", fromlist=["x"]).results(self.store))
+        self.assertEqual(len(res), 17)
+        self.assertFalse(any(res.values()), res)
+        self.ready = self.post(EMPLOYEE, "GRN page open aagala")
+        self.go()
+        kb = self.api.keyboards[-1]
+        self.tap(EMPLOYEE, "Prepare fix", kb=kb)
+        self.make_bot()
+        self.tap(ADMIN, "Prepare fix")
+        self.tap(ADMIN, "Prepare fix", kb=kb)
+        self.go()
+        self.tap(ADMIN, "Approve and put live")
+        self.go()
+        self.tap(EMPLOYEE, "work aagudhu", chat=GROUP)
+        self.owner("/stop"), self.owner("/resume")
+        got = {k for k, v in __import__("sentinel.pilot", fromlist=["x"]).results(self.store) if v}
+        for k in ("Tanglish report became a ticket", "Fix prepared and tested", "Approved in Telegram", "Deployed and verified",
+                  "Employee confirmed or reopened", "Someone else's button press refused", "Old or expired button refused",
+                  "Work continued after a restart", "Emergency stop and resume"):
+            self.assertIn(k, got)
+        self.assertNotIn("Tamil voice note understood", got)
+
+    def test_sentry_new_errors_after_deploy(self):
+        self.ready_to_deploy()
+        self.tap(ADMIN, "Approve and put live")
+        self.go()
+        s = self.bot.deployer.sentry
+        s.cfg = Config(**{**self.cfg.__dict__, "sentry_token": "x"})
+        s.issues = lambda q, *a, **k: [{"title": "TypeError: x", "where": "GRN", "count": 4, "last": ""}] if self.dep()["merge_sha"] in q else []
+        self.tap(EMPLOYEE, "work aagudhu", chat=GROUP)
+        self.go(3, 900)
+        self.assertIn("1 new error(s)", self.private())
+        self.tap(ADMIN, "Undo it")                     # still possible after the ticket was closed
+        self.assertEqual(self.dep()["kind"], "rollback")
+
+
+for _n in dir(Flow):
+    if _n.startswith("test_") and _n not in Release.__dict__:
+        setattr(Release, _n, None)
 for _n in dir(g6.Phase6GitHub):
     if _n.startswith("test_") and _n not in Flow.__dict__:
         setattr(Flow, _n, None)

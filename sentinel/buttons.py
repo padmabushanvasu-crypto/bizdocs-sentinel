@@ -20,6 +20,8 @@ import re
 import secrets
 import time
 
+from . import pilot
+
 EXPIRY_SEC = 7 * 86400
 _DATA = re.compile(r"p:([0-9]{1,12}):([0-9a-f]{8}):([0-9]{1,2})")
 OPEN_TICKETS = ("triaged", "needs_info", "awaiting_owner", "investigated", "fix_ready",
@@ -30,7 +32,7 @@ DEFER_SEC = 86400
 LATER_SEC = 4 * 3600
 MAX_REMINDERS = 3
 MAX_REPORTER_QUESTIONS = 3
-OWNER_KINDS = ("decision", "fix", "review", "deploy", "after_deploy", "merge_link", "note", "confirm_close")
+OWNER_KINDS = ("decision", "fix", "review", "deploy", "after_deploy", "merge_link", "note", "confirm_close", "send_answer")
 # Never fixed without asking first, whatever Claude says about the risk.
 SENSITIVE = re.compile(r"stock|ledger|invoice|pric|cost|gst|tax|payment|amount|bom|conver|numbering|auth|permission|"
                        r"role|audit|supabase", re.I)
@@ -202,8 +204,10 @@ class Buttons:
             return answer(say("not_yours", lang), True)
         if p["status"] == "open" and (p["expires_at"] <= self.clock() or not self._still_valid(conn, p)):
             self.retire(conn, "id=?", (p["id"],))
+            self.store.audit("button_stale", uid, chat_id, {"prompt": p["id"]}, conn)
             return answer(say("inactive", lang), True)
         if p["status"] != "open":
+            self.store.audit("button_stale", uid, chat_id, {"prompt": p["id"]}, conn)
             return answer(say("inactive", lang), p["status"] == "stale")
         options = json.loads(p["options"])
         idx = int(m[3])
@@ -214,7 +218,7 @@ class Buttons:
             return answer(say("how_to_reply", lang), True)  # stays open: they answer by replying
 
         shared = {"explain": self._explain, "note": self._note, "defer": self._defer, "later": self._defer}
-        act = shared.get(value) if p["kind"] in ("decision", "fix", "review", "deploy", "verify") else None
+        act = shared.get(value) if p["kind"] in ("decision", "fix", "review", "deploy", "verify", "send_answer") else None
         refusal = (act or getattr(self, f"_do_{p['kind']}"))(conn, p, value, label, user)
         if refusal:
             return answer(refusal, True)
@@ -235,6 +239,8 @@ class Buttons:
         """The ticket must still be at the point where the question was asked."""
         if not p["ticket_id"]:
             return True
+        if p["kind"] == "after_deploy":   # undoing stays possible after the reporter confirmed; rollback() checks the rest
+            return True
         t = self._ticket(conn, p["ticket_id"])
         if t["status"] in ("closed", "duplicate"):
             return False
@@ -248,7 +254,7 @@ class Buttons:
             r = conn.execute("SELECT id, status FROM fixes WHERE ticket_id=? ORDER BY id DESC LIMIT 1",
                              (t["id"],)).fetchone()
             return r is not None and r["id"] == p["ref"] and r["status"] == "ready"
-        if p["kind"] in ("fix", "review"):  # only the newest finished investigation may lead to a fix
+        if p["kind"] in ("fix", "review", "send_answer"):  # only the newest finished investigation may lead to a fix
             r = conn.execute("SELECT MAX(id) FROM investigations WHERE ticket_id=? AND status='done' "
                              "AND kind='investigate'", (t["id"],)).fetchone()
             return r[0] == p["ref"]
@@ -356,7 +362,7 @@ class Buttons:
             f = conn.execute("SELECT status FROM fixes WHERE id=?", (ref,)).fetchone()
             if f and f["status"] == "ready":
                 return self.ask_deploy(conn, t, ref, text)
-        elif kind in ("fix", "review"):
+        elif kind in ("fix", "review", "send_answer"):
             return (self.ask_fix_report if kind == "fix" else self.ask_review)(conn, t, ref, text)
         self.tell_owner(conn, text)
 
@@ -364,7 +370,7 @@ class Buttons:
     def may_prepare_alone(self, conn, t, rep: dict) -> bool:
         """Low-risk only. Decided here from facts, not by asking Claude for permission."""
         places = [f["path"] for f in rep["affected_files"]] + rep["db_objects"] + [t["affected_area"] or ""]
-        return (self.store.get("autofix", "1") == "1" and self.fixer.ready()
+        return (self.store.get("autofix", "0") == "1" and not pilot.active(self.store) and self.fixer.ready()
                 and rep["issue_type"] == "code_bug" and rep["fix_layer"] == "frontend" and rep["fix_risk"] == "low"
                 and rep["confidence"] >= 0.7 and not rep["protected_areas"] and not rep["injection_detected"]
                 and not t["injection_detected"] and t["defect_or_change"] == "defect"
@@ -372,7 +378,7 @@ class Buttons:
                 and conn.execute("SELECT 1 FROM fixes WHERE ticket_id=?", (t["id"],)).fetchone() is None)
 
     def after_investigation(self, conn, t, inv_id: int, rep: dict, text: str) -> None:
-        self.retire(conn, "ticket_id=? AND kind IN ('decision','fix','review')", (t["id"],))
+        self.retire(conn, "ticket_id=? AND kind IN ('decision','fix','review','send_answer')", (t["id"],))
         lang = lang_key(t["original_language"])
         asked = conn.execute("SELECT COUNT(*) FROM ticket_events WHERE ticket_id=? AND event='claude_asked'",
                              (t["id"],)).fetchone()[0]
@@ -384,6 +390,12 @@ class Buttons:
             self.ask_reporter(conn, t, q, opts, lang)
             self.tell_owner(conn, f"❓ {t['code']}: I asked {t['reporter_name'] or 'the reporter'}: {q}\n"
                                   "Nothing for you to do; I continue when they answer.")
+            return
+        if rep["issue_type"] in ("user_error", "expected_behaviour") and rep["reporter_answer"] \
+                and rep["confidence"] >= 0.7 and pilot.active(self.store):
+            self._report(conn, "send_answer", t, text, f"⚖️ DECISION for {t['code']}: nothing is broken. Send this answer to "
+                         f"{t['reporter_name'] or 'the reporter'}?\n“{rep['reporter_answer']}”",
+                         [("send", "✅ Send this answer"), *MORE], inv_id)
             return
         if rep["issue_type"] in ("user_error", "expected_behaviour") and rep["reporter_answer"] \
                 and rep["confidence"] >= 0.7:
@@ -553,6 +565,17 @@ class Buttons:
         if t["status"] == "awaiting_owner":
             conn.execute("UPDATE tickets SET status='investigated', owner_approved=1 WHERE id=?", (t["id"],))
         self.tell_owner(conn, text)
+
+    def _do_send_answer(self, conn, p, value, label, user):
+        t = self._ticket(conn, p["ticket_id"])
+        if value == "reject":
+            self._reject(conn, t)
+            return
+        rep = json.loads(conn.execute("SELECT result_json FROM investigations WHERE id=?", (p["ref"],)).fetchone()[0])
+        lang = lang_key(t["original_language"])
+        conn.execute("UPDATE tickets SET status='awaiting_verification', updated_at=? WHERE id=?", (self.clock(), t["id"]))
+        self.event(conn, t["id"], "explained_to_reporter")
+        self._ask_verify(conn, t, f"💡 {t['code']}: {rep['reporter_answer']}\n\n{say('answered_ask', lang)}", lang)
 
     def _do_review(self, conn, p, value, label, user):
         self._reject(conn, self._ticket(conn, p["ticket_id"]))
