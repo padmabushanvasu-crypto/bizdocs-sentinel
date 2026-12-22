@@ -43,6 +43,7 @@ KINDS = ("defect", "business_change", "question", "unclear")
 LANGS = ("english", "tamil", "tanglish", "mixed")
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".pdf"}
 MAX_ATTEMPTS = 3
+DOUBT_BELOW = 0.6         # the light model's answer is checked by the main model below this
 INTENTS = ("new_issue", "feature_request", "follow_up", "additional_evidence", "clarification",
            "resolution_confirmation", "recurring_issue", "expected_behaviour", "general_discussion",
            "acknowledgment", "ambiguous")
@@ -197,7 +198,7 @@ def _validate(o: dict) -> dict:
 
 class Triage:
     def __init__(self, store, data_dir: Path, runner: ClaudeRunner | None, daily_runs: int,
-                 notify_admin, clock=time.time):
+                 notify_admin, clock=time.time, light_model: str | None = None):
         self.store = store
         self.data_dir = Path(data_dir)
         self.runner = runner
@@ -205,6 +206,7 @@ class Triage:
         self.notify_admin = notify_admin
         self.clock = clock
         self.buttons = None      # set by the bot
+        self.light_model = light_model
 
     @property
     def enabled(self) -> bool:
@@ -348,7 +350,15 @@ class Triage:
         try:
             case, stats = self.build_case(thread["id"], workdir)
             self.store.set(f"ai_runs_{self._day()}", self.runs_today() + 1)
-            result = self.runner.run(INSTRUCTION, case, SYSTEM, SCHEMA, workdir)
+            model = self.light_model or self.runner.model
+            result = self.runner.run(INSTRUCTION, case, SYSTEM, SCHEMA, workdir, model=model)
+            self._count(model)
+            first = result["output"]
+            if model != self.runner.model and (first.get("intent") == "ambiguous" or first.get("injection_detected")
+                                               or float(first.get("confidence") or 0) < DOUBT_BELOW):
+                self.store.set(f"ai_runs_{self._day()}", self.runs_today() + 1)
+                result = self.runner.run(INSTRUCTION, case, SYSTEM, SCHEMA, workdir)
+                self._count(self.runner.model)
         except ClaudeError as e:
             self._on_error(thread, e)
             return False
@@ -359,6 +369,9 @@ class Triage:
         with self.store.tx() as conn:
             self._apply(conn, thread, ans, result, stats)
         return True
+
+    def _count(self, model: str) -> None:
+        self.store.conn.execute("INSERT INTO claude_runs(ts, kind, model) VALUES(?,'triage',?)", (self.clock(), model))
 
     def _plain_ack(self, thread_id: int) -> bool:
         """"ok", "thanks sir", "👍" on their own never need Claude, unless they may confirm or answer something."""
@@ -442,6 +455,18 @@ class Triage:
         if existing is not None and existing["status"] == "reopened":
             return False
 
+        # We asked, they answered: "yes" or a tapped button is an answer, not small talk.
+        if existing is not None and existing["status"] == "needs_info" and (
+                intent in SILENT or not ans["is_support_request"]):
+            tap = conn.execute("SELECT 1 FROM prompts WHERE ticket_id=? AND kind='clarify' AND status='answered' "
+                               "AND answered_at>=?", (existing["id"], existing["updated_at"])).fetchone()
+            if tap or not _ACK.match((last["text"] or "").strip()) or last["media_kind"]:
+                ans.update(is_support_request=True, intent="clarification", needs_clarification=False)
+                for k in ("title", "summary_en", "category", "affected_area", "priority", "severity",
+                          "defect_or_change", "original_language"):
+                    ans[k] = existing[k] or ans[k]
+                return False
+
         target = existing
         if target is None and ans["related_ticket"]:
             target = conn.execute(
@@ -500,8 +525,8 @@ class Triage:
         tid = thread["id"]
         first = self._first_message(conn, tid)
         chat_id = thread["chat_id"]
-        last = conn.execute("SELECT * FROM messages WHERE thread_id=? ORDER BY sent_at DESC, id DESC LIMIT 1",
-                            (tid,)).fetchone()
+        last = conn.execute("SELECT * FROM messages WHERE thread_id=? AND chat_id=? ORDER BY sent_at DESC, id DESC "
+                            "LIMIT 1", (tid, chat_id)).fetchone()
         existing = conn.execute("SELECT * FROM tickets WHERE thread_id=?", (tid,)).fetchone()
         lang = lang_key(ans["original_language"])
         if ans["injection_detected"]:

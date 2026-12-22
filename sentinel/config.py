@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 
 class ConfigError(RuntimeError):
@@ -31,6 +31,8 @@ class Config:
     claude_auth: bool = False      # a Claude plan token or API key is configured
     claude_bin: str = "claude"
     claude_model: str = "sonnet"
+    claude_triage_model: str = "haiku"   # sorts group messages; the main model re-reads only the doubtful ones
+    app_url: str = "https://bizdocs-v2.vercel.app"   # checked before and after every deployment
     ai_daily_runs: int = 40        # max Claude triage runs per day (protects plan limits)
     repo_url: str = "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"
     repo_branch: str = "main"
@@ -91,6 +93,8 @@ class Config:
                              or env.get("ANTHROPIC_API_KEY", "").strip()),
             claude_bin=env.get("SENTINEL_CLAUDE_BIN", "claude"),
             claude_model=env.get("SENTINEL_CLAUDE_MODEL", "sonnet"),
+            claude_triage_model=env.get("SENTINEL_CLAUDE_TRIAGE_MODEL", "haiku"),
+            app_url=env.get("SENTINEL_APP_URL", "https://bizdocs-v2.vercel.app"),
             ai_daily_runs=int(env.get("SENTINEL_AI_DAILY_RUNS", "40")),
             repo_url=env.get("SENTINEL_REPO_URL", "https://github.com/padmabushanvasu-crypto/bizdocs-V2.git"),
             repo_branch=env.get("SENTINEL_REPO_BRANCH", "main"),

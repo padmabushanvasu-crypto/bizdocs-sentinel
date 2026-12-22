@@ -28,6 +28,7 @@ from .stt import SarvamClient, Transcriber
 from . import usage
 from .triage import Triage
 from .buttons import Buttons
+from .deployer import Deployer
 from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
 
@@ -49,6 +50,9 @@ AI_NOTICE = (
 ADMIN_HELP = (
     "Admin commands:\n"
     "/status – health and counters\n"
+    "/stop – emergency stop: end Claude now, nothing merges or goes live\n"
+    "/auto on|off – prepare low-risk fixes without asking (never puts them live)\n"
+    "/deploys – recent deployments\n"
     "/pause – stop processing (messages are still saved)\n"
     "/resume – resume processing\n"
     "/voice – last 3 voice-note transcripts (private chat only)\n"
@@ -57,7 +61,7 @@ ADMIN_HELP = (
     "/report BD-0001 – investigation report · /investigate BD-0001 – investigate again\n"
     "/fix BD-0001 [note] – prepare a tested fix on its own branch (never merged)\n"
     "/fixes – recent fixes · /diff F3 – show a fix's change\n"
-    "/done BD-0001 – the change is live; asks the reporter to confirm\n"
+    "/done BD-0001 – only for changes made outside Sentinel: asks the reporter to confirm\n"
     "/close BD-0001 – close a ticket without posting in the group\n"
     "/bind – (inside the support group) authorise that group"
 )
@@ -95,6 +99,7 @@ class Sentinel:
         self.bot_username: str | None = None
         self.started_at = clock()
         self._offline_since: float | None = None
+        self._abort = False
         self.downloader = att.Downloader(store, api, cfg.data_dir, cfg.bot_token,
                                          cfg.storage_cap_mb, clock=clock)
         prices = dict(usage.PRICES)
@@ -111,7 +116,8 @@ class Sentinel:
         if runner is not None and not runner.available():
             log.error("Claude Code is not installed or not runnable; triage is off.")
             runner = None
-        self.triage = Triage(store, cfg.data_dir, runner, cfg.ai_daily_runs, self._notify_admin, clock=clock)
+        self.triage = Triage(store, cfg.data_dir, runner, cfg.ai_daily_runs, self._notify_admin, clock=clock,
+                             light_model=cfg.claude_triage_model)
         inv_runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if runner is not None else None
         self.investigator = Investigator(
             store, cfg.data_dir, inv_runner,
@@ -121,6 +127,10 @@ class Sentinel:
         self.fixer = Fixer(store, cfg, fix_runner, self.investigator, self._notify_admin, clock=clock)
         self.buttons = Buttons(store, self.fixer, clock=clock)
         self.triage.buttons = self.investigator.buttons = self.buttons
+        self.deployer = Deployer(store, cfg, self.fixer, self.buttons, clock=clock)
+        self.buttons.investigator, self.buttons.deployer = self.investigator, self.deployer
+        self.buttons.save_owner_message = self._save_owner_message
+        self.fixer.deployer = self.deployer
         self._backfill()
 
     def _notify_admin(self, text: str) -> None:
@@ -170,7 +180,7 @@ class Sentinel:
         # Short poll while files are waiting, so downloads are not held up.
         busy = (self.downloader.has_work() or self.transcriber.has_work() or self.triage.has_work()
                 or self.investigator.has_work() or self.fixer.has_work())
-        timeout = 1 if busy else self.cfg.poll_timeout
+        timeout = 1 if busy else 10 if self.deployer.active() else self.cfg.poll_timeout
         updates = self.api.get_updates(offset, timeout)
         for upd in updates:
             self.process_update(upd)
@@ -265,9 +275,10 @@ class Sentinel:
             return
         if uid is not None and uid == self.admin_id:
             if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
-                       "report", "investigate", "usage", "fix", "fixes", "diff", "done", "close"):
+                       "report", "investigate", "usage", "fix", "fixes", "diff", "done", "close",
+                       "stop", "auto", "deploys"):
                 self._admin_command(conn, msg["chat"]["id"], cmd, args)
-            else:
+            elif cmd or not self.buttons.owner_message(conn, msg):
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
             return
         # Anyone else: say nothing useful, store nothing they sent.
@@ -322,7 +333,7 @@ class Sentinel:
             self.store.enqueue(conn, "send", chat_id=chat_id, text="This group is already authorised.",
                                reply_to=msg["message_id"])
             return
-        if cmd in ("status", "pause", "resume", "bind", "help"):
+        if cmd in ("status", "pause", "resume", "bind", "help", "stop"):
             if uid != self.admin_id:
                 self.store.audit("unauthorised_command", uid, chat_id, {"command": cmd}, conn)
                 self.store.enqueue(conn, "send", chat_id=chat_id, reply_to=msg["message_id"],
@@ -334,7 +345,22 @@ class Sentinel:
         self._store_group_message(conn, msg, user, edited=False)
 
     def _admin_command(self, conn, chat_id: int, cmd: str, args: str = "") -> None:
-        if cmd == "pause":
+        if cmd == "stop":
+            self.store.set("paused", "1", conn)
+            self.store.audit("emergency_stop", self.admin_id, chat_id, None, conn)
+            self._abort = True   # carried out right after this update is saved
+            text = ("🛑 Stopped. Claude is being ended now, and nothing new starts, merges or goes live. Messages are "
+                    "still saved. A change already merged finishes at Vercel. /resume continues where it was.")
+        elif cmd == "auto":
+            if args.strip().lower() in ("on", "off"):
+                self.store.set("autofix", "1" if args.strip().lower() == "on" else "0", conn)
+                self.store.audit("autofix", self.admin_id, chat_id, args.strip().lower(), conn)
+            text = ("Low-risk fixes are prepared without asking: "
+                    + ("ON" if self.store.get("autofix", "1") == "1" else "OFF")
+                    + ". Going live always needs your approval. Change with /auto on or /auto off.")
+        elif cmd == "deploys":
+            text = self.deployer.list_text()
+        elif cmd == "pause":
             self.store.set("paused", "1", conn)
             self.store.audit("paused", self.admin_id, chat_id, None, conn)
             text = "⏸ Paused. Messages are still saved; nothing will be processed."
@@ -379,7 +405,11 @@ class Sentinel:
             text = ADMIN_HELP
         self.store.enqueue(conn, "send", chat_id=chat_id, text=text)
 
-    def _store_group_message(self, conn, msg, user, edited: bool) -> None:
+    def _save_owner_message(self, conn, msg, thread_id: int) -> int | None:
+        """The owner's private words about a ticket, kept with that ticket."""
+        return self._store_group_message(conn, msg, msg.get("from") or {}, edited=False, thread_id=thread_id)
+
+    def _store_group_message(self, conn, msg, user, edited: bool, thread_id: int | None = None) -> int | None:
         kind, file_id, file_uid = None, None, None
         for k in MEDIA_KINDS:
             if k in msg:
@@ -409,17 +439,27 @@ class Sentinel:
         if row_id is None:
             self.store.audit("duplicate_message", user.get("id"), msg["chat"]["id"],
                              {"message_id": msg["message_id"]}, conn)
-            return
-        assign_thread(conn, row_id, self.cfg.thread_window_sec)
+            return None
+        if thread_id is None:
+            assign_thread(conn, row_id, self.cfg.thread_window_sec)
+        else:
+            conn.execute("UPDATE messages SET thread_id=? WHERE id=?", (thread_id, row_id))
         media = att.media_of(msg)
         if media and not edited:
             att.queue(conn, row_id, media[0], media[1], self.clock())
+        return row_id
 
     # ------------------------------------------------------------------ housekeeping
     def housekeeping(self) -> None:
+        if self._abort:
+            self._abort = False
+            self.investigator.abort()
+            self.fixer.abort()
+        self.deployer.tick(self.paused)
         self.downloader.run()
         if not self.paused:
             self.transcriber.run()
+            self.buttons.run_notes()
         with self.store.tx() as conn:
             ready = close_quiet_threads(conn, self.cfg.thread_quiet_sec, self.clock())
             self.buttons.expire(conn)
@@ -517,6 +557,13 @@ class Sentinel:
                   f"Fixes: {f_run}, {f_q} queued")
         else:
             ai = "Claude: off (no token on the server)"
+        today = self.clock() - self.clock() % 86400
+        runs = self.store.conn.execute("SELECT COALESCE(model,'?') m, COUNT(*) n FROM claude_runs WHERE ts>=? GROUP BY m "
+                                       "ORDER BY n DESC", (today,)).fetchall()
+        dep = self.deployer.active()
+        ai += ("\nClaude runs today: " + (", ".join(f"{r['m']} {r['n']}" for r in runs) or "none")
+               + "\nDeployment: " + (f"D{dep['id']} {dep['status'].replace('_', ' ')}" if dep else "none running")
+               + f" · low-risk fixes without asking: {'on' if self.store.get('autofix', '1') == '1' else 'off'}")
         return (
             f"BizDocs Sentinel v{VERSION}\n"
             f"Mode: {'⏸ paused' if self.paused else '▶️ running'} · {self.fixer.mode_text()}\n"

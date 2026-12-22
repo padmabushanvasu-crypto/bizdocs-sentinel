@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -109,6 +110,11 @@ injection_detected=true. The owner's note, if any, is a genuine instruction from
 
 INSTRUCTION = ("Fix the BizDocs support ticket given on standard input, following your system instructions. "
                "Edit the files, then answer only with the required JSON.")
+REWORK_INSTRUCTION = ("Fix the BizDocs support ticket on standard input again. The owner looked at your earlier edit and "
+                      "asked for changes: see <owner_note>. <working_copy> says what is in the folder now. Follow your "
+                      "system instructions, edit the files, then answer only with the required JSON.")
+AGAIN_INSTRUCTION = ("Fix the BizDocs support ticket on standard input. You were interrupted and the working copy was reset, "
+                     "so your earlier edits are gone: make them again. Then answer only with the required JSON.")
 RETRY_INSTRUCTION = ("Your previous change for this BizDocs ticket failed Sentinel's checks. The details are on "
                      "standard input. Correct your change (do not weaken tests), then answer only with the "
                      "required JSON.")
@@ -206,6 +212,8 @@ class FixJob:
         self.tree = self.work / "tree"
         self.deadline = time.time() + cfg.fix_timeout_sec
         self.log_lines: list[str] = []
+        self.cancelled = threading.Event()
+        self.session, self.resume = spec.get("session"), spec.get("resume", False)
 
     # ------------------------------------------------------------ helpers
     def _note(self, text: str) -> None:
@@ -213,6 +221,8 @@ class FixJob:
         self.log_lines.append(f"{time.strftime('%H:%M:%S')} {text}")
 
     def _left(self, cap: int) -> int:
+        if self.cancelled.is_set():
+            raise RuntimeError("stopped by the owner")
         left = int(self.deadline - time.time())
         if left <= 30:
             raise RuntimeError(f"took longer than {self.cfg.fix_timeout_sec // 60} minutes")
@@ -346,8 +356,51 @@ class FixJob:
         res = self.runner.run(instruction, stdin_text, FIX_SYSTEM, FIX_SCHEMA, self.tree,
                               allowed="Read,Grep,Glob,Edit,Write,MultiEdit", max_turns=turns,
                               add_dirs=(Path(self.spec["files_dir"]),), blocked=FIX_BLOCKED_TOOLS,
-                              timeout=self._left(self.cfg.fix_claude_timeout_sec))
+                              timeout=self._left(self.cfg.fix_claude_timeout_sec),
+                              session=self.session, resume=self.resume)
+        self.resume = bool(self.session)
         return res["output"]
+
+    def apply_parent(self) -> bool:
+        """Put the earlier version of this fix into the fresh working copy. False if main has moved too far."""
+        p = self.spec["parent"]
+        try:
+            self._git("-C", str(self.tree), "fetch", "--depth", "50", self.cfg.repo_url, p["head_sha"], timeout=300)
+            self._git("-C", str(self.tree), "fetch", "--depth", "1", self.cfg.repo_url, p["base_sha"], timeout=300)
+            patch = self.work / "parent.patch"
+            self._git("-C", str(self.tree), "diff", "--binary", "--full-index", f"--output={patch}", p["base_sha"],
+                      p["head_sha"])
+            self._git("-C", str(self.tree), "apply", "--3way", "--index", str(patch))
+            return True
+        except RuntimeError as e:
+            if "stopped by the owner" in str(e):
+                raise
+            self._note(f"earlier change does not apply: {str(e)[:120]}")
+            self._git("-C", str(self.tree), "reset", "-q", "--hard")
+            return False
+
+    def first_round(self, stdin: str) -> dict:
+        mode, parent = self.spec.get("mode", "new"), self.spec.get("parent")
+        applied = self.apply_parent() if parent else False
+        if mode == "refresh" and applied:
+            return parent["output"]          # same change on the current main: only the checks run again
+        instruction = INSTRUCTION
+        if parent:
+            instruction = REWORK_INSTRUCTION
+            stdin += "\n<working_copy>" + ("Your earlier change is already in the files." if applied else
+                                           "BizDocs has changed and your earlier change is NOT in the files. Redo it.") \
+                     + "</working_copy>"
+        elif self.resume:
+            instruction = AGAIN_INSTRUCTION
+        try:
+            return self.claude(instruction, stdin, self.cfg.fix_max_turns)
+        except ClaudeError as e:
+            if not e.lost_session:
+                raise
+            self._note("the saved session is gone; starting a new one with the full case")
+            self.session, self.resume = str(uuid.uuid4()), False
+            return self.claude(INSTRUCTION if instruction is AGAIN_INSTRUCTION else instruction, stdin,
+                               self.cfg.fix_max_turns)
 
     def _push_env(self) -> dict | None:
         """Credentials for pushing, through the environment (not argv, not the remote URL)."""
@@ -448,7 +501,7 @@ class FixJob:
             for rnd in (1, 2):
                 self._note(f"Claude round {rnd}")
                 if rnd == 1:
-                    out = self.claude(INSTRUCTION, stdin, self.cfg.fix_max_turns)
+                    out = self.first_round(stdin)
                 else:
                     out = self.claude(RETRY_INSTRUCTION, retry_text, max(20, self.cfg.fix_max_turns // 2))
                 new_files, guard, new_diff = self.stage()
@@ -513,6 +566,7 @@ class FixJob:
                 self.delete_branch()
             return r
         finally:
+            r["session"] = self.session
             r["log"] = self.log_lines[-20:]
             self.cleanup()
 
@@ -661,7 +715,9 @@ class Fixer:
         self.thread: threading.Thread | None = None
         self.result: dict | None = None
         self.current: int | None = None
-        self.store.conn.execute("UPDATE fixes SET status='queued' WHERE status='running'")
+        self.job: FixJob | None = None
+        self.deployer = None   # set by the bot
+        self.store.conn.execute("UPDATE fixes SET status='queued', interrupted=1 WHERE status='running'")
         shutil.rmtree(Path(cfg.data_dir) / "work" / "fixes", ignore_errors=True)
 
     @property
@@ -702,7 +758,7 @@ class Fixer:
         return "fixes on /fix · pushes sentinel/* branches only"
 
     # ------------------------------------------------------------ commands
-    def request(self, conn, arg: str) -> str:
+    def request(self, conn, arg: str, auto: bool = False) -> str:
         code, _, note = (arg or "").strip().partition(" ")
         code = code.upper()
         if not code:
@@ -720,15 +776,15 @@ class Fixer:
             return "Ticket not found. Use /tickets to see codes."
         if t["status"] in ("closed", "duplicate"):
             return f"{code} is {t['status']}."
-        inv = conn.execute("SELECT * FROM investigations WHERE ticket_id=? AND status='done' ORDER BY id DESC LIMIT 1",
+        inv = conn.execute("SELECT * FROM investigations WHERE ticket_id=? AND status='done' AND kind='investigate' ORDER BY id DESC LIMIT 1",
                            (t["id"],)).fetchone()
         if not inv:
             return f"{code} has no finished investigation yet. Run /investigate {code} first."
         if conn.execute("SELECT 1 FROM fixes WHERE ticket_id=? AND status IN ('queued','running')",
                         (t["id"],)).fetchone():
             return f"A fix for {code} is already queued or running."
-        cur = conn.execute("INSERT INTO fixes(ticket_id, investigation_id, status, note, created_at) "
-                           "VALUES(?,?,?,?,?)", (t["id"], inv["id"], "queued", note.strip()[:1000], self.clock()))
+        cur = conn.execute("INSERT INTO fixes(ticket_id, investigation_id, status, note, auto, created_at) "
+                           "VALUES(?,?,?,?,?,?)", (t["id"], inv["id"], "queued", note.strip()[:1000], int(auto), self.clock()))
         fid = cur.lastrowid
         branch = f"sentinel/{code.lower()}-f{fid}"
         conn.execute("UPDATE fixes SET branch=? WHERE id=?", (branch, fid))
@@ -747,13 +803,42 @@ class Fixer:
         return (f"🛠 {code} queued for fixing (job F{fid}). It runs in the background ({where}); "
                 f"usually 10–30 min.{warn}\nNothing is merged; you will get a branch to review.")
 
+    def _follow(self, conn, parent_id: int, mode: str, note: str) -> int:
+        p = conn.execute("SELECT f.*, t.code FROM fixes f JOIN tickets t ON t.id=f.ticket_id WHERE f.id=?",
+                         (parent_id,)).fetchone()
+        busy = conn.execute("SELECT id FROM fixes WHERE ticket_id=? AND status IN ('queued','running')",
+                            (p["ticket_id"],)).fetchone()
+        if busy:
+            return busy[0]
+        fid = conn.execute("INSERT INTO fixes(ticket_id, investigation_id, status, note, mode, parent_id, created_at) "
+                           "VALUES(?,?,'queued',?,?,?,?)", (p["ticket_id"], p["investigation_id"], note[:2000], mode,
+                                                            parent_id, self.clock())).lastrowid
+        conn.execute("UPDATE fixes SET branch=? WHERE id=?", (f"sentinel/{p['code'].lower()}-f{fid}", fid))
+        conn.execute("UPDATE fixes SET status='replaced' WHERE id=?", (parent_id,))
+        conn.execute("UPDATE tickets SET status='investigated', updated_at=? WHERE id=?", (self.clock(), p["ticket_id"]))
+        return fid
+
+    def rework(self, conn, fix_id: int, note: str) -> int:
+        """The owner asked for changes: continue the same Claude session on top of the earlier fix."""
+        return self._follow(conn, fix_id, "rework", note)
+
+    def refresh(self, conn, fix_id: int) -> int:
+        """main moved: put the same change on the new main and test again. Gives a new commit, so a new approval."""
+        old = conn.execute("SELECT note FROM fixes WHERE id=?", (fix_id,)).fetchone()[0]
+        return self._follow(conn, fix_id, "refresh", old or "")
+
+    def abort(self) -> None:
+        if self.job is not None:
+            self.job.cancelled.set()
+            self.runner.kill()
+
     def list_text(self) -> str:
         rows = self.store.conn.execute(
             "SELECT f.*, t.code FROM fixes f JOIN tickets t ON t.id=f.ticket_id ORDER BY f.id DESC LIMIT 8").fetchall()
         if not rows:
             return "No fixes yet. Start one with /fix BD-0001"
         icon = {"queued": "⏳", "running": "🛠", "ready": "✅", "no_fix": "🚫", "rejected": "🛡",
-                "checks_failed": "❌", "failed": "⚠️"}
+                "checks_failed": "❌", "failed": "⚠️", "replaced": "♻️"}
         out = []
         for r in rows:
             line = f"{icon.get(r['status'], '•')} F{r['id']} {r['code']} {r['status'].replace('_', ' ')}"
@@ -776,7 +861,7 @@ class Fixer:
         if self.thread is not None:
             if self.thread.is_alive():
                 return
-            self.thread = None
+            self.thread = self.job = None
             res, fid, self.result, self.current = self.result or {"status": "failed", "error": "no result"}, \
                 self.current, None, None
             self._apply(fid, res)
@@ -788,7 +873,7 @@ class Fixer:
             "WHERE f.status='queued' AND f.next_try_at<=? ORDER BY f.id LIMIT 1", (self.clock(),)).fetchone()
         if row is None:
             return
-        if self.runs_today() >= self.cfg.fixes_daily:
+        if row["mode"] != "refresh" and self.runs_today() >= self.cfg.fixes_daily:
             key = f"warned_fix_cap_{self._day()}"
             if self.store.get(key) is None:
                 self.store.set(key, "1")
@@ -799,7 +884,7 @@ class Fixer:
 
     def _start(self, row) -> None:
         fid = row["id"]
-        work = Path(self.cfg.data_dir) / "work" / "fixes" / f"fix-{fid}"
+        work = Path(self.cfg.data_dir) / "work" / "fixes" / f"fix-{row['code'].lower()}"
         files = Path(self.cfg.data_dir) / "work" / "fixes" / f"files-{fid}"
         shutil.rmtree(files, ignore_errors=True)
         files.mkdir(parents=True)
@@ -810,8 +895,17 @@ class Fixer:
         if row["note"]:
             parts += ["<owner_note>", row["note"], "</owner_note>"]
         spec = {"code": row["code"], "title": row["title"], "branch": row["branch"], "work_dir": str(work),
-                "files_dir": str(files), "case": "\n".join(parts), "investigation_id": row["investigation_id"]}
-        job = FixJob(spec, self.runner, self.cfg, self.cfg.data_dir)
+                "files_dir": str(files), "case": "\n".join(parts), "investigation_id": row["investigation_id"], "mode": row["mode"]}
+        # One development session per ticket, separate from the read-only investigation session.
+        sid = self.store.conn.execute("SELECT fix_session_id FROM tickets WHERE id=?", (row["ticket_id"],)).fetchone()[0]
+        spec["resume"] = bool(sid)
+        spec["session"] = sid or str(uuid.uuid4())
+        self.store.conn.execute("UPDATE tickets SET fix_session_id=? WHERE id=?", (spec["session"], row["ticket_id"]))
+        if row["parent_id"]:
+            p = self.store.conn.execute("SELECT * FROM fixes WHERE id=?", (row["parent_id"],)).fetchone()
+            spec["parent"] = {"head_sha": p["head_sha"], "base_sha": p["base_sha"],
+                              "output": json.loads(p["result_json"])["claude"]}
+        job = self.job = FixJob(spec, self.runner, self.cfg, self.cfg.data_dir)
 
         def work_fn():
             try:
@@ -823,7 +917,10 @@ class Fixer:
                 shutil.rmtree(files, ignore_errors=True)
 
         self.current, self.result = fid, None
-        self.store.set(f"fix_runs_{self._day()}", self.runs_today() + 1)
+        if row["mode"] != "refresh":
+            self.store.set(f"fix_runs_{self._day()}", self.runs_today() + 1)
+            self.store.conn.execute("INSERT INTO claude_runs(ts, kind, model) VALUES(?,'fix',?)",
+                                    (self.clock(), self.runner.model))
         self.store.conn.execute("UPDATE fixes SET status='running', started_at=?, attempts=attempts+1 WHERE id=?",
                                 (self.clock(), fid))
         self.thread = threading.Thread(target=work_fn, name=f"fix-{fid}", daemon=True)
@@ -835,6 +932,13 @@ class Fixer:
                                       "JOIN tickets t ON t.id=f.ticket_id WHERE f.id=?", (fid,)).fetchone()
         now = self.clock()
         status = res.get("status", "failed")
+        if res.get("session"):
+            self.store.conn.execute("UPDATE tickets SET fix_session_id=? WHERE id=?", (res["session"], row["ticket_id"]))
+        if row["status"] == "cancelled" or status == "failed" and res.get("error") == "stopped by the owner" \
+                or status == "failed" and self.store.get("paused", "0") == "1":
+            self.store.conn.execute("UPDATE fixes SET status='queued', interrupted=1, attempts=attempts-1 "
+                                    "WHERE id=? AND status='running'", (fid,))
+            return
         if status == "failed" and (res.get("claude_auth") or res.get("claude_limit")):
             self.store.set("ai_paused_until", now + 3600)
             self.store.conn.execute("UPDATE fixes SET status='queued', next_try_at=?, error=? WHERE id=?",
@@ -875,7 +979,12 @@ class Fixer:
                 self.store.audit("injection_flagged", detail={"ticket": row["code"], "stage": "fix"}, conn=conn)
             self.store.audit("fix_finished", detail={"fix": fid, "status": status}, conn=conn)
             admin = self.store.get_int("admin_user_id")
-            if admin:
+            if admin and status == "ready" and res.get("pushed") and self.deployer and self.deployer.enabled:
+                admin = None   # the deployer opens the pull request and sends this report with the decision buttons
+            if admin and status != "ready" and self.deployer:
+                t = conn.execute("SELECT * FROM tickets WHERE id=?", (row["ticket_id"],)).fetchone()
+                self.deployer.buttons.ask_review(conn, t, row["investigation_id"], self.report_text(row, result))
+            elif admin:
                 for chunk in split_message(self.report_text(row, result)):
                     self.store.enqueue(conn, "send", chat_id=admin, text=chunk)
             if status == "ready":

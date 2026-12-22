@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import subprocess
+import threading
 from pathlib import Path
 
 log = logging.getLogger("sentinel.claude")
@@ -31,10 +33,11 @@ AUTH_HINTS = ("invalid api key", "please run /login", "not logged in", "authenti
 
 
 class ClaudeError(Exception):
-    def __init__(self, msg: str, auth: bool = False, limit: bool = False):
+    def __init__(self, msg: str, auth: bool = False, limit: bool = False, lost_session: bool = False):
         super().__init__(msg)
         self.auth = auth
         self.limit = limit
+        self.lost_session = lost_session
 
 
 class ClaudeRunner:
@@ -45,6 +48,17 @@ class ClaudeRunner:
         self.timeout = timeout
         self.max_turns = max_turns
         self.extra_env = extra_env or {}
+        self.proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    def kill(self) -> None:
+        """Emergency stop of a foreground run."""
+        with self._lock:
+            if self.proc is not None and self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self.proc.kill()
 
     def available(self) -> bool:
         env = os.environ
@@ -67,12 +81,13 @@ class ClaudeRunner:
 
     def command(self, instruction: str, system: str, schema: dict, allowed: str = "Read",
                 max_turns: int | None = None, add_dirs: tuple = (),
-                blocked: str = BLOCKED_TOOLS) -> list[str]:
+                blocked: str = BLOCKED_TOOLS, model: str | None = None, session: str | None = None,
+                resume: bool = False) -> list[str]:
         cmd = [
             self.binary, "-p", instruction,
             "--output-format", "json",
             "--json-schema", json.dumps(schema),
-            "--model", self.model,
+            "--model", model or self.model,
             "--max-turns", str(max_turns or self.max_turns),
             "--permission-mode", "dontAsk",
             "--allowedTools", allowed,
@@ -83,6 +98,10 @@ class ClaudeRunner:
         ]
         for d in add_dirs:
             cmd += ["--add-dir", str(d)]
+        if session:   # documented: --session-id names a new session, --resume continues it from any folder
+            cmd += ["--resume" if resume else "--session-id", session]
+        else:
+            cmd += ["--no-session-persistence"]
         return cmd
 
     @staticmethod
@@ -94,6 +113,8 @@ class ClaudeRunner:
             data = {}
         low = (str(data.get("result") or "") + " " + (stderr or "")[-500:]).lower()
         if returncode != 0 or data.get("is_error"):
+            if "no conversation found" in low:
+                raise ClaudeError("the saved Claude session is gone", lost_session=True)
             if any(h in low for h in AUTH_HINTS):
                 raise ClaudeError("Claude login problem", auth=True)
             if "usage limit" in low or "rate limit" in low or "limit reached" in low:
@@ -109,23 +130,33 @@ class ClaudeRunner:
 
     def run(self, instruction: str, stdin_text: str, system: str, schema: dict, workdir: Path,
             allowed: str = "Read", max_turns: int | None = None, add_dirs: tuple = (),
-            blocked: str = BLOCKED_TOOLS, timeout: int | None = None) -> dict:
+            blocked: str = BLOCKED_TOOLS, timeout: int | None = None, model: str | None = None,
+            session: str | None = None, resume: bool = False) -> dict:
         cmd = self.command(instruction, system, schema, allowed=allowed, max_turns=max_turns,
-                           add_dirs=add_dirs, blocked=blocked)
+                           add_dirs=add_dirs, blocked=blocked, model=model, session=session, resume=resume)
         limit = timeout or self.timeout
         try:
-            proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True,
-                                  cwd=str(workdir), env=self._env(), timeout=limit)
+            with self._lock:
+                proc = self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                    stderr=subprocess.PIPE, text=True, cwd=str(workdir),
+                                                    env=self._env(), start_new_session=True)
+            out, err = proc.communicate(stdin_text, timeout=limit)
         except subprocess.TimeoutExpired:
+            self.kill()
+            proc.communicate()
             raise ClaudeError(f"Claude did not finish within {limit}s") from None
         except OSError as e:
             raise ClaudeError(f"could not start Claude Code: {type(e).__name__}") from None
-        return self.parse(proc.returncode, proc.stdout, proc.stderr)
+        finally:
+            self.proc = None
+        return self.parse(proc.returncode, out, err)
 
     # ---- background runs (long investigations must not block Telegram) --------
     def start(self, instruction: str, stdin_text: str, system: str, schema: dict, cwd: Path,
-              logdir: Path, allowed: str, max_turns: int, add_dirs: tuple = ()) -> subprocess.Popen:
-        cmd = self.command(instruction, system, schema, allowed=allowed, max_turns=max_turns, add_dirs=add_dirs)
+              logdir: Path, allowed: str, max_turns: int, add_dirs: tuple = (), session: str | None = None,
+              resume: bool = False) -> subprocess.Popen:
+        cmd = self.command(instruction, system, schema, allowed=allowed, max_turns=max_turns, add_dirs=add_dirs,
+                           session=session, resume=resume)
         logdir.mkdir(parents=True, exist_ok=True)
         (logdir / "stdin.txt").write_text(stdin_text)
         try:

@@ -67,6 +67,7 @@ class Phase5(unittest.TestCase):
             self.bot.process_update(u)
         self.bot.flush_outbox()
         self.api.sent.clear()
+        self.store.set("autofix", "0")   # automatic fixes are covered in test_phase7_autonomous
         (self.fake_dir / "answer.json").write_text(json.dumps(answer()))
         (self.fake_dir / "inv_answer.json").write_text(json.dumps(inv_answer()))
 
@@ -181,8 +182,9 @@ class Phase5(unittest.TestCase):
         self.make_bot()  # Sentinel restarts
         self.assertEqual(self.store.conn.execute("SELECT status FROM investigations").fetchone()[0], "queued")
         (self.fake_dir / "inv_mode").unlink()
-        self.cycle()
-        self.wait_done()
+        for _ in range(3):   # one more round if Claude was killed before it had saved the session
+            self.cycle()
+            self.wait_done()
         self.assertEqual(self.ticket()["status"], "investigated")
 
     def test_timeout_kills_retries_then_fails(self):
