@@ -27,6 +27,7 @@ from .claude_runner import ClaudeRunner
 from .stt import SarvamClient, Transcriber
 from . import usage
 from .triage import Triage
+from .buttons import Buttons
 from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
 
@@ -56,6 +57,8 @@ ADMIN_HELP = (
     "/report BD-0001 – investigation report · /investigate BD-0001 – investigate again\n"
     "/fix BD-0001 [note] – prepare a tested fix on its own branch (never merged)\n"
     "/fixes – recent fixes · /diff F3 – show a fix's change\n"
+    "/done BD-0001 – the change is live; asks the reporter to confirm\n"
+    "/close BD-0001 – close a ticket without posting in the group\n"
     "/bind – (inside the support group) authorise that group"
 )
 
@@ -116,6 +119,8 @@ class Sentinel:
             cfg.investigations_daily, cfg.investigation_timeout_sec, self._notify_admin, clock=clock)
         fix_runner = ClaudeRunner(cfg.claude_bin, cfg.claude_model) if runner is not None else None
         self.fixer = Fixer(store, cfg, fix_runner, self.investigator, self._notify_admin, clock=clock)
+        self.buttons = Buttons(store, self.fixer, clock=clock)
+        self.triage.buttons = self.investigator.buttons = self.buttons
         self._backfill()
 
     def _notify_admin(self, text: str) -> None:
@@ -178,9 +183,11 @@ class Sentinel:
                 self.store.set("tg_offset", uid + 1, conn)
             return
         with self.store.tx() as conn:
+            conn.execute("SAVEPOINT upd")
             try:
                 self._dispatch(conn, upd)
-            except Exception as e:  # a bad update must never wedge the queue
+            except Exception as e:  # a bad update must never wedge the queue, nor half-apply
+                conn.execute("ROLLBACK TO upd")
                 log.exception("update %s failed", uid)
                 self.store.audit("update_error", detail={"update_id": uid,
                                  "error": redact(repr(e), self.cfg.bot_token)}, conn=conn)
@@ -194,7 +201,8 @@ class Sentinel:
             self._on_message(conn, upd["message"], edited=False)
         elif "edited_message" in upd:
             self._on_message(conn, upd["edited_message"], edited=True)
-        # callback_query handled from Phase 7 (approval buttons)
+        elif "callback_query" in upd:
+            self.buttons.on_callback(conn, upd["callback_query"])
 
     # ------------------------------------------------------------------ handlers
     def _on_membership(self, conn: sqlite3.Connection, m: dict) -> None:
@@ -257,7 +265,7 @@ class Sentinel:
             return
         if uid is not None and uid == self.admin_id:
             if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
-                       "report", "investigate", "usage", "fix", "fixes", "diff"):
+                       "report", "investigate", "usage", "fix", "fixes", "diff", "done", "close"):
                 self._admin_command(conn, msg["chat"]["id"], cmd, args)
             else:
                 self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
@@ -356,6 +364,10 @@ class Sentinel:
             text = self.investigator.requeue(args.strip()) if args.strip() else "Usage: /investigate BD-0001"
         elif cmd == "fix" and chat_id == self.admin_id:
             text = self.fixer.request(conn, args)
+        elif cmd == "done" and chat_id == self.admin_id:
+            text = self.buttons.mark_live(conn, args)
+        elif cmd == "close" and chat_id == self.admin_id:
+            text = self.buttons.close_command(conn, args)
         elif cmd == "fixes" and chat_id == self.admin_id:
             text = self.fixer.list_text()
         elif cmd == "diff" and chat_id == self.admin_id:
@@ -410,6 +422,7 @@ class Sentinel:
             self.transcriber.run()
         with self.store.tx() as conn:
             ready = close_quiet_threads(conn, self.cfg.thread_quiet_sec, self.clock())
+            self.buttons.expire(conn)
             for tid in ready:
                 self.store.audit("thread_ready", chat_id=self.group_id, detail={"thread": tid}, conn=conn)
         # Understand one ready draft per cycle, once its voice notes are transcribed.
@@ -430,7 +443,14 @@ class Sentinel:
             p = json.loads(item["params"])
             try:
                 if item["action"] == "send":
-                    sent = self.api.send_message(p["chat_id"], p["text"], p.get("reply_to"))
+                    markup = self.buttons.markup(p["prompt_id"]) if p.get("prompt_id") else None
+                    if p.get("prompt_id") and markup is None:  # answered or replaced before it was sent
+                        self.store.outbox_result(item["id"], True)
+                        continue
+                    extra = {"reply_markup": markup} if markup else {}
+                    sent = self.api.send_message(p["chat_id"], p["text"], p.get("reply_to"), **extra)
+                    if markup and isinstance(sent, dict):
+                        self.buttons.sent(p["prompt_id"], sent["message_id"])
                     if p.get("thread_id") and isinstance(sent, dict) and sent.get("message_id"):
                         self.store.conn.execute(
                             "INSERT OR IGNORE INTO bot_messages(chat_id, message_id, thread_id, ticket_id, kind, sent_at) "
@@ -442,6 +462,10 @@ class Sentinel:
                         self.api.pin(p["chat_id"], sent["message_id"])
                     except TelegramError:
                         pass  # bot is not a group admin; the notice is still posted
+                elif item["action"] == "edit":
+                    self.api.edit_message(p["chat_id"], p["message_id"], p["text"])
+                elif item["action"] == "answer":
+                    self.api.answer_callback(p["callback_id"], p["text"], p["alert"])
                 elif item["action"] == "leave":
                     self.api.leave_chat(p["chat_id"])
                 self.store.outbox_result(item["id"], True)
@@ -515,7 +539,8 @@ class Sentinel:
         if not rows:
             return "No open tickets." if self.triage.enabled else \
                 "No tickets yet. Claude is not set up on the server, so drafts are waiting."
-        icon = {"triaged": "📝", "needs_info": "❓", "awaiting_owner": "⚖️", "investigated": "🔎", "fix_ready": "🛠"}
+        icon = {"triaged": "📝", "needs_info": "❓", "awaiting_owner": "⚖️", "investigated": "🔎", "fix_ready": "🛠",
+                "awaiting_verification": "🚀", "reopened": "🔁"}
         return "\n".join(f"{icon.get(r['status'], '•')} {r['code']} {r['priority']} {r['title']}"
                          + (f" (×{r['report_count']})" if r["report_count"] > 1 else "") for r in rows)
 

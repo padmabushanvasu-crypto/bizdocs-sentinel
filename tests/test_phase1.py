@@ -30,6 +30,7 @@ class FakeAPI:
         self.pinned: list[int] = []
         self.offline = False
         self.next_id = 900
+        self.keyboards, self.edits, self.answers = [], [], []
 
     def get_me(self):
         if self.offline:
@@ -42,12 +43,20 @@ class FakeAPI:
         batch = self.queue.pop(0) if self.queue else []
         return [u for u in batch if offset is None or u["update_id"] >= offset]
 
-    def send_message(self, chat_id, text, reply_to=None):
+    def send_message(self, chat_id, text, reply_to=None, reply_markup=None):
         if self.offline:
             raise NetworkError("sendMessage: URLError")
         self.next_id += 1
         self.sent.append((chat_id, text))
+        if reply_markup:
+            self.keyboards.append((chat_id, self.next_id, text, reply_markup["inline_keyboard"]))
         return {"message_id": self.next_id}
+
+    def edit_message(self, chat_id, message_id, text):
+        self.edits.append((chat_id, message_id, text))
+
+    def answer_callback(self, callback_id, text="", alert=False):
+        self.answers.append((callback_id, text, alert))
 
     def leave_chat(self, chat_id):
         self.left.append(chat_id)
