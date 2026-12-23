@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 
 class ConfigError(RuntimeError):

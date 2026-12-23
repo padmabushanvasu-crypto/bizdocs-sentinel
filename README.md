@@ -285,6 +285,17 @@ Sarvam request is written to the `api_usage` table at the moment it succeeds
   dashboard; estimates continue from that figure (this also absorbs costs the
   meter cannot see, such as the 1 s test call `sentinel-secret SARVAM_API_KEY` makes)
 * `sentinel-usage token` – create/replace the widget token (shown once)
+* `sentinel-usage check` – tests the widget's whole path (meter against finished
+  transcripts, API service, token, Tailscale address, phone); `--repair` also
+  starts the API and puts its private Tailscale address back
+* `sentinel-usage test` – one real 5-second Sarvam request (about Rs 0.04) through
+  the bot's own client and meter, then checks that `/v1/usage` moved
+
+A meter write that fails never stops a transcription; the usage is added
+afterwards from the finished transcript. A dashboard reading above the previous
+one is a top-up: it raises the total credit and leaves "used" intact. In the
+API, `credit.remaining` is always an estimate; `credit.provider_reported` is the
+last figure Sarvam's dashboard showed (null = never entered).
 
 The widget reads `GET /v1/usage` (Bearer token) from a separate, read-only
 service (`bizdocs-usage-api`, 127.0.0.1:8787). It holds no bot keys and returns

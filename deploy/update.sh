@@ -55,7 +55,10 @@ install -m 755 "$APP_DIR/deploy/sentinel-usage.sh" /usr/local/bin/sentinel-usage
 install -m 644 "$APP_DIR/deploy/bizdocs-usage-api.service" /etc/systemd/system/bizdocs-usage-api.service
 systemctl daemon-reload
 # The widget API runs only once a token exists (sentinel-usage token); it is never started otherwise.
-if [[ -f /etc/bizdocs-sentinel/usage-api.env ]]; then systemctl restart bizdocs-usage-api || true; fi
+if [[ -f /etc/bizdocs-sentinel/usage-api.env ]]; then
+  systemctl enable -q bizdocs-usage-api || true   # so it also comes back after a reboot
+  systemctl restart bizdocs-usage-api || echo "⚠️  The widget API did not restart: sentinel-usage check"
+fi
 systemctl restart bizdocs-sentinel
 sleep 3
 if systemctl is-active -q bizdocs-sentinel; then

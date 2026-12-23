@@ -59,7 +59,10 @@ if [[ $NAME == SARVAM_API_KEY ]]; then
          --form-string model=saaras:v4 --form-string mode=codemix \
          https://api.sarvam.ai/speech-to-text || true)
   case $code in
-    200) say "✅ Sarvam accepted the key." ;;
+    200) say "✅ Sarvam accepted the key."
+         # Sarvam bills this second too, so it goes into the usage meter.
+         (cd /opt/bizdocs-sentinel && runuser -u sentinel -- env SENTINEL_DATA_DIR=/var/lib/bizdocs-sentinel \
+           python3 -m sentinel.usage_cli key-check) >/dev/null 2>&1 || true ;;
     401|403) fail "Sarvam rejected that key (HTTP $code). Nothing changed." ;;
     *) echo "Could not confirm the key (HTTP ${code:-none}); saving it anyway." ;;
   esac

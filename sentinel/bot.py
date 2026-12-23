@@ -107,12 +107,10 @@ class Sentinel:
         self._menu_due = False
         self.downloader = att.Downloader(store, api, cfg.data_dir, cfg.bot_token,
                                          cfg.storage_cap_mb, clock=clock)
-        prices = dict(usage.PRICES)
-        prices[("sarvam", "stt")] = usage.Rate(cfg.sarvam_stt_rate_per_min / 60, "second", "INR", "ceil",
-                                               f"Rs {cfg.sarvam_stt_rate_per_min}/min, rounded up per request")
-        self.meter = usage.Meter(store.conn, prices, clock=clock)
+        self.meter = usage.Meter(store.conn, usage.prices_with(cfg.sarvam_stt_rate_per_min), clock=clock)
         self.meter.ensure_pool("sarvam", cfg.sarvam_credit_inr, "INR")
         self.meter.backfill_sarvam_transcripts()
+        self.meter.recover_missing()
         self.transcriber = Transcriber(
             store, cfg.data_dir,
             SarvamClient(cfg.sarvam_api_key) if cfg.sarvam_api_key else None,

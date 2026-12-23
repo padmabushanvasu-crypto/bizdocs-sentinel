@@ -22,6 +22,7 @@ database connection; it never sees keys, transcripts or messages.
 """
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 import time
@@ -29,6 +30,8 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger("sentinel.usage")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS api_usage (
@@ -76,6 +79,13 @@ PRICES: dict[tuple[str, str], Rate] = {
     # ("groq", "stt"): Rate(..., "second", "USD", "ceil", "...")   # added when Groq is wired in
 }
 
+
+def prices_with(sarvam_rate_per_min: float) -> dict[tuple[str, str], Rate]:
+    """The default prices with this server's Sarvam rate, for the bot and the admin commands alike."""
+    return {**PRICES, ("sarvam", "stt"): Rate(sarvam_rate_per_min / 60, "second", "INR", "ceil",
+                                              f"Rs {sarvam_rate_per_min}/min, rounded up per request")}
+
+
 # Starting credit per provider pool (Sarvam gives Rs 100 to new verified users).
 DEFAULT_CREDIT = {"sarvam": (100.0, "INR")}
 
@@ -113,6 +123,8 @@ class Meter:
             "unit, cost, currency, ref, note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (key, provider, kind, model, self.clock() if ts is None else ts, float(quantity), units,
              rate.unit, round(units * rate.per_unit, 6), rate.currency, ref, note))
+        if cur.rowcount != 1:
+            log.warning("usage row skipped: request id already recorded (%s, %s)", provider, ref)
         return cur.rowcount == 1
 
     def ensure_pool(self, provider: str, credit: float, currency: str) -> None:
@@ -157,8 +169,80 @@ class Meter:
                           (str(self.clock()),))
         return n
 
+    def recover_missing(self, transcript_id: int | None = None) -> int:
+        """Add usage for finished transcripts whose live meter rows are missing or incomplete.
+
+        A transcription must never fail because of the meter, so a failed meter write is only logged.
+        The transcript itself keeps its seconds and pieces; what the ledger lacks is added from there.
+        Safe to repeat: one recovery row per transcript, and complete transcripts are left alone.
+        """
+        rate = self.prices[("sarvam", "stt")]
+        n = 0
+        for t in self.conn.execute(
+                "SELECT t.id, t.billed_seconds, t.pieces, t.model, t.done_at, COUNT(u.id), "
+                "COALESCE(SUM(u.quantity),0), COALESCE(SUM(u.request_key LIKE 'sarvam:legacy-%' "
+                "OR u.request_key LIKE 'sarvam:recovered-%'),0) "
+                "FROM transcripts t LEFT JOIN api_usage u ON u.ref='transcript:' || t.id "
+                "WHERE t.status='done' AND t.provider='sarvam' AND t.billed_seconds>0 AND (? IS NULL OR t.id=?) "
+                "GROUP BY t.id", (transcript_id, transcript_id)).fetchall():
+            pieces, rows = max(int(t[2] or 1), 1), t[5]
+            seconds = t[1] - t[6]
+            if t[7] or rows >= pieces or seconds <= CEIL_TOLERANCE_SEC:
+                continue
+            units = billed(seconds, rate)
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO api_usage(request_key, provider, kind, model, ts, quantity, billed_units, "
+                "unit, cost, currency, ref, note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f"sarvam:recovered-transcript-{t[0]}", "sarvam", "stt", t[3], t[4] or self.clock(), seconds, units,
+                 rate.unit, round(units * rate.per_unit, 6), rate.currency, f"transcript:{t[0]}",
+                 f"recovered: {pieces - rows} of {pieces} requests had no meter row"))
+            n += cur.rowcount
+        if n:
+            log.warning("recovered usage for %d transcript(s) the live meter had missed", n)
+        return n
+
 
 # ---------------------------------------------------------------------- reading
+def _credit(conn: sqlite3.Connection, p: str, tz: ZoneInfo) -> dict | None:
+    """Walk the known balances in order, so that a top-up adds credit and never hides what was consumed."""
+    anchors = conn.execute("SELECT ts, balance, source FROM credit_anchors WHERE provider=? ORDER BY ts, id",
+                           (p,)).fetchall()
+    if not anchors:
+        return None
+
+    def spent(after: float, until: float | None = None) -> float:
+        return conn.execute("SELECT COALESCE(SUM(cost),0) FROM api_usage WHERE provider=? AND ts>? "
+                            "AND (? IS NULL OR ts<=?)", (p, after, until, until)).fetchone()[0]
+
+    start, consumed, added = anchors[0][1], 0.0, 0.0
+    for prev, cur in zip(anchors, anchors[1:]):
+        if cur[1] <= prev[1]:
+            consumed += prev[1] - cur[1]         # the provider's own figure for this period
+        else:                                     # balance went up: credit was added in between
+            used = spent(prev[0], cur[0])
+            consumed += used
+            added += cur[1] - (prev[1] - used)
+    last = anchors[-1]
+    since = spent(last[0])
+    consumed += since
+    total = start + added
+    reading = next((a for a in reversed(anchors) if a[2] == "dashboard"), None)
+    return {
+        "initial": round(start, 2),
+        "total": round(total, 2),                 # starting credit + top-ups
+        "topped_up": round(added, 2),
+        "remaining": round(last[1] - since, 4),
+        "consumed": round(consumed, 4),
+        "percent_used": round(100 * consumed / total, 3) if total else None,
+        "basis": last[2],                         # initial | dashboard
+        "basis_at": _iso(last[0], tz),
+        "estimated": True,                        # always: there is no balance API
+        # The last balance Sarvam itself showed, typed in with `sentinel-usage sync`; null = never read.
+        "provider_reported": {"balance": round(reading[1], 2), "at": _iso(reading[0], tz),
+                              "metered_since": round(since, 4)} if reading else None,
+    }
+
+
 def _day_start(now: float, tz: ZoneInfo) -> float:
     d = datetime.fromtimestamp(now, tz).replace(hour=0, minute=0, second=0, microsecond=0)
     return d.timestamp()
@@ -192,12 +276,6 @@ def summary(conn: sqlite3.Connection, now: float | None = None, tz_name: str = "
         today = conn.execute(
             "SELECT COALESCE(SUM(cost),0), COALESCE(SUM(quantity),0), COUNT(*) FROM api_usage "
             "WHERE provider=? AND ts>=?", (p, today0)).fetchone()
-        anchor = conn.execute(
-            "SELECT ts, balance, source, note FROM credit_anchors WHERE provider=? "
-            "ORDER BY ts DESC, id DESC LIMIT 1", (p,)).fetchone()
-        initial = conn.execute(
-            "SELECT balance FROM credit_anchors WHERE provider=? AND source='initial' ORDER BY id LIMIT 1",
-            (p,)).fetchone()
         daily = {}
         for ts, cost in conn.execute("SELECT ts, cost FROM api_usage WHERE provider=? AND ts>=?", (p, week0)):
             k = datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d")
@@ -209,32 +287,17 @@ def summary(conn: sqlite3.Connection, now: float | None = None, tz_name: str = "
 
         currency = setting(f"credit_{p}_currency") or conn.execute(
             "SELECT currency FROM api_usage WHERE provider=? LIMIT 1", (p,)).fetchone()[0]
-        credit = None
-        if anchor is not None:
-            since = conn.execute("SELECT COALESCE(SUM(cost),0) FROM api_usage WHERE provider=? AND ts>?",
-                                 (p, anchor[0])).fetchone()[0]
-            remaining = anchor[1] - since
-            start = initial[0] if initial else anchor[1]
-            consumed = max(start - remaining, 0.0)
-            credit = {
-                "initial": round(start, 2),
-                "remaining": round(remaining, 4),
-                "consumed": round(consumed, 4),
-                "percent_used": round(100 * consumed / start, 3) if start else None,
-                "basis": anchor[2],                       # initial | dashboard
-                "basis_at": _iso(anchor[0], tz),
-                "estimated": True,                        # always: there is no balance API
-            }
         providers[p] = {
             "currency": currency,
             "metered_spend": round(tot[0], 4),
             "today_spend": round(today[0], 4),
             "today_requests": today[2],
+            "today_audio_seconds": round(today[1], 1),
             "audio_seconds": round(tot[1], 1),
             "billed_units": round(tot[2], 1),
             "requests": tot[3],
             "last_usage_at": _iso(tot[4], tz),
-            "credit": credit,
+            "credit": _credit(conn, p, tz),
             "last_7_days": week,
         }
 
@@ -265,11 +328,12 @@ def summary_text(s: dict) -> str:
         lines.append(f"\n{name.capitalize()}")
         if p["credit"]:
             c = p["credit"]
-            lines.append(f"Remaining: {cur}{c['remaining']:.2f} of {cur}{c['initial']:.2f} "
+            lines.append(f"Remaining: {cur}{c['remaining']:.2f} of {cur}{c['total']:.2f} "
                          f"({c['percent_used']:.2f}% used)")
             basis = "starting credit" if c["basis"] == "initial" else f"dashboard reading {c['basis_at'][:16]}"
+            lines.append(f"Credit used: {cur}{c['consumed']:.2f}")
             lines.append(f"Based on: {basis}")
-        lines.append(f"Today: {cur}{p['today_spend']:.4f} · {p['today_requests']} requests")
+        lines.append(f"Today: {cur}{p['today_spend']:.4f} · {p['today_requests']} requests · {p['today_audio_seconds']:.0f}s audio")
         lines.append(f"Metered total: {cur}{p['metered_spend']:.4f} · {p['requests']} requests · "
                      f"{p['audio_seconds']:.0f}s audio")
     lines.append("\nCorrect it from the dashboard with: sentinel-usage sync sarvam <balance>")

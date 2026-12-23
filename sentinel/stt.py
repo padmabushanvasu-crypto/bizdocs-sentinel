@@ -177,7 +177,7 @@ class Transcriber:
             for p in pieces:
                 res = self.client.transcribe(p)
                 # Sarvam has billed this request now, even if a later piece fails: meter it at once.
-                self._meter(res, p, seconds if p == path else None, row["id"])
+                self._meter(res, p, seconds if p == path else None, f"transcript:{row['id']}")
                 if res.get("transcript"):
                     texts.append(res["transcript"].strip())
                 if res.get("language_code"):
@@ -208,16 +208,26 @@ class Transcriber:
                   language_probability=prob, provider="sarvam", model=MODEL, mode=MODE,
                   billed_seconds=seconds, month=self._month_key(), pieces=len(pieces),
                   attempts=row["attempts"] + 1, last_error=None, done_at=self.clock())
+        self._recover(row["id"])
         return True
 
-    def _meter(self, res: dict, piece: Path, seconds: float | None, tid: int) -> None:
+    def _recover(self, tid: int) -> None:
+        """If a meter write failed during this note, add the usage now from the finished transcript."""
+        if self.meter is None:
+            return
+        try:
+            self.meter.recover_missing(tid)
+        except Exception:  # tried again at the next start
+            log.exception("could not check the usage of transcript %s", tid)
+
+    def _meter(self, res: dict, piece: Path, seconds: float | None, ref: str) -> None:
         if self.meter is None:
             return
         try:
             secs = seconds or probe_seconds(piece) or float(CHUNK_SEC)
             rid = res.get("request_id")
             self.meter.record("sarvam", "stt", secs, request_id=str(rid) if rid else None,
-                              model=MODEL, ref=f"transcript:{tid}")
+                              model=MODEL, ref=ref)
         except Exception:  # metering must never stop a transcription
             log.exception("could not record Sarvam usage")
 

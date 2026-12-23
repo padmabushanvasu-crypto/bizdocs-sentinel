@@ -11,6 +11,7 @@
 // Run it in the app again any time to see details, or to change the settings.
 //
 // Every figure is an ESTIMATE metered on the server (Sarvam has no balance API).
+// A balance that Sarvam itself showed appears separately as "Sarvam showed ₹…", with its date.
 // The widget always says when data is cached, outdated or the bot is offline.
 
 const KEY_URL = "bizusage.url"
@@ -78,20 +79,16 @@ async function load() {
   const req = new Request(url)
   req.headers = { Authorization: "Bearer " + token, Accept: "application/json" }
   req.timeoutInterval = 12
-  try {
-    const body = await req.loadString()
-    const code = req.response ? req.response.statusCode : 0
-    if (code === 200) {
-      const data = JSON.parse(body)
-      if (!data.providers || !data.providers[PROVIDER]) throw new Error("no " + PROVIDER + " data")
-      writeCache(data)
-      return { state: data.stale ? "bot-offline" : "live", data, at: Date.now() }
-    }
-    const why = code === 401 ? "Token rejected" : code === 429 ? "Too many attempts" : "Server error " + code
-    return fromCache(why, code === 401)
-  } catch (e) {
-    return fromCache("No connection")
-  }
+  let body
+  try { body = await req.loadString() } catch (e) { return fromCache("No connection. Is Tailscale on?") }
+  const code = req.response ? req.response.statusCode : 0
+  if (code !== 200)
+    return fromCache(code === 401 ? "Token rejected" : code === 429 ? "Too many attempts" : "Server error " + code, code === 401)
+  let data
+  try { data = JSON.parse(body) } catch (e) { return fromCache("Unexpected answer from server") }
+  if (!data.providers || !data.providers[PROVIDER]) return fromCache("No Sarvam data on server")
+  writeCache(data)
+  return { state: data.stale ? "bot-offline" : "live", data, at: Date.now() }
 }
 
 function fromCache(reason, authError = false) {
@@ -109,7 +106,8 @@ function money(v, cur) {
   return sym + v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 function duration(sec) {
-  sec = Math.round(sec || 0)
+  if (sec === null || sec === undefined || isNaN(sec)) return "–"   // server not updated yet: never show a false 0
+  sec = Math.round(sec)
   if (sec < 60) return sec + "s"
   const m = Math.floor(sec / 60), s = sec % 60
   if (m < 60) return m + "m " + s + "s"
@@ -120,12 +118,12 @@ function hhmm(ms) {
   df.dateFormat = (new Date().toDateString() === d.toDateString()) ? "HH:mm" : "d MMM HH:mm"
   return df.string(d)
 }
-function ago(ms) {
-  const m = Math.round((Date.now() - ms) / 60000)
-  if (m < 1) return "just now"
-  if (m < 60) return m + " min ago"
-  if (m < 1440) return Math.round(m / 60) + " h ago"
-  return Math.round(m / 1440) + " d ago"
+function day(iso) { const df = new DateFormatter(); df.dateFormat = "d MMM"; return df.string(new Date(Date.parse(iso))) }
+// What Sarvam's own dashboard last showed, as opposed to the running estimate.
+function reported(c, cur, long) {
+  const r = c.provider_reported
+  if (!r) return long ? "never read" : "Sarvam balance not read yet"
+  return (long ? "" : "Sarvam showed ") + money(r.balance, cur) + (long ? " · " : ", ") + (long ? hhmm(Date.parse(r.at)) : day(r.at))
 }
 function zoneColor(pct) { return pct >= 85 ? C.red : pct >= 60 ? C.amber : C.green }
 
@@ -201,9 +199,9 @@ function status(res) {
   const c = p && p.credit
   if (res.state === "cached") {
     const old = Date.now() - res.at > STALE_CACHE_MIN * 60000
-    return { text: (res.authError ? "TOKEN REJECTED" : "OFFLINE") + " · cached " + hhmm(res.at), color: old || res.authError ? C.red : C.amber }
+    return { text: (res.authError ? "TOKEN REJECTED" : /^No conn/.test(res.reason) ? "OFFLINE" : "SERVER PROBLEM") + " · last " + hhmm(res.at), color: old || res.authError ? C.red : C.amber }
   }
-  if (res.state === "bot-offline") return { text: "BOT OFFLINE · balance may be outdated", color: C.red }
+  if (res.state === "bot-offline") return { text: "BOT OFFLINE · may be old", color: C.red }
   if (c && c.basis === "initial") return { text: "ESTIMATE · not yet synced", color: C.amber }
   if (c && c.basis_at && Date.now() - Date.parse(c.basis_at) > SYNC_REMINDER_DAYS * 86400000)
     return { text: "ESTIMATE · sync dashboard", color: C.amber }
@@ -261,11 +259,11 @@ function buildWidget(res, family) {
     txt(row, money(c.remaining, cur), Font.boldRoundedSystemFont(17), dim ? C.sub : zoneColor(pct || 0), { center: true })
     row.addSpacer()
     const sub = w.addStack(); sub.addSpacer()
-    txt(sub, "left · today " + money(p.today_spend, cur), Font.mediumSystemFont(9), C.sub, { center: true })
+    txt(sub, "left · today " + duration(p.today_audio_seconds) + " · all " + duration(p.audio_seconds), Font.mediumSystemFont(9), C.sub, { center: true })
     sub.addSpacer()
     w.addSpacer(3)
     const sr = w.addStack(); sr.addSpacer()
-    txt(sr, st.text, Font.semiboldSystemFont(8), st.color, { center: true, min: 0.5 })
+    txt(sr, st.text + (res.state === "cached" ? "" : " · " + hhmm(res.at)), Font.semiboldSystemFont(8), st.color, { center: true, min: 0.5 })
     sr.addSpacer()
     return w
   }
@@ -289,12 +287,12 @@ function buildWidget(res, family) {
   const col = body.addStack(); col.layoutVertically()
   txt(col, "REMAINING (EST.)", Font.semiboldSystemFont(9), C.faint)
   txt(col, money(c.remaining, cur), Font.boldRoundedSystemFont(26), dim ? C.sub : zoneColor(pct || 0))
-  txt(col, "of " + money(c.initial, cur) + " credit", Font.mediumSystemFont(10), C.sub)
+  txt(col, reported(c, cur), Font.mediumSystemFont(10), C.sub)
   col.addSpacer(6)
   const grid = [
-    ["Spent", money(c.consumed, cur)],
-    ["Today", money(p.today_spend, cur)],
-    ["Audio", duration(p.audio_seconds)],
+    ["Used", money(c.consumed, cur) + " of " + money(c.total ?? c.initial, cur)],
+    ["Today", duration(p.today_audio_seconds)],
+    ["All time", duration(p.audio_seconds)],
   ]
   for (const [k, v] of grid) {
     const r = col.addStack(); r.centerAlignContent()
@@ -302,7 +300,7 @@ function buildWidget(res, family) {
   }
   w.addSpacer()
   const foot = w.addStack()
-  const updated = res.state === "cached" ? "Saved " + ago(res.at) : "Updated " + hhmm(res.at)
+  const updated = "Last refresh " + hhmm(res.at)
   txt(foot, updated, Font.mediumSystemFont(8), C.faint)
   foot.addSpacer()
   if (p.last_usage_at) txt(foot, "Last voice note " + hhmm(Date.parse(p.last_usage_at)), Font.mediumSystemFont(8), C.faint)
@@ -322,14 +320,17 @@ async function showDetails(res) {
   if (res.data) {
     const p = res.data.providers[PROVIDER], c = p.credit || {}, cur = p.currency, st = status(res)
     add("Status", st.text, st.color)
+    if (res.reason) add("Problem", res.reason, C.red)
     add("Remaining (estimated)", money(c.remaining, cur))
-    add("Credit used", money(c.consumed, cur) + " (" + (c.percent_used ?? "–") + "%)")
+    add("Credit used", money(c.consumed, cur) + " of " + money(c.total ?? c.initial, cur) + " (" + (c.percent_used ?? "–") + "%)")
+    add("Sarvam's own figure", reported(c, cur, true))
     add("Today's spend", money(p.today_spend, cur) + " · " + p.today_requests + " req")
     add("Metered total", money(p.metered_spend, cur) + " · " + p.requests + " req")
-    add("Audio transcribed", duration(p.audio_seconds))
+    add("Transcribed today", duration(p.today_audio_seconds))
+    add("Transcribed in total", duration(p.audio_seconds))
     add("Balance based on", c.basis === "dashboard" ? "dashboard " + hhmm(Date.parse(c.basis_at)) : "starting credit")
     add("Bot heartbeat", res.data.bot.heartbeat_at ? hhmm(Date.parse(res.data.bot.heartbeat_at)) : "never")
-    add(res.state === "cached" ? "Cached at" : "Fetched", hhmm(res.at))
+    add("Last successful refresh", hhmm(res.at))
     for (const day of p.last_7_days || []) add("  " + day.date, money(day.spent, cur))
   } else {
     add("Status", res.reason || "Not configured", C.red)

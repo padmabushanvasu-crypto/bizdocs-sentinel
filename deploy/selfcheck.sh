@@ -60,5 +60,10 @@ finally:
   code=$(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN:-none}" | curl -s -o /dev/null -w '%{http_code}' --max-time 20 -K - https://api.github.com/repos/padmabushanvasu-crypto/bizdocs-V2)
   [[ $code == 200 ]] ); say $? "GitHub accepts the branch account"
 if [[ -f $ETC/deploy-key.pem ]]; then echo "ℹ️  Deploy app: connected"; else echo "ℹ️  Deploy app: not connected yet (sentinel-deploy-setup)"; fi
+if [[ -f $ETC/usage-api.env ]]; then
+  # The widget only: a problem here never means Sentinel itself is broken.
+  if out=$(/usr/local/bin/sentinel-usage check 2>&1); then echo "ℹ️  iPhone usage widget: working"
+  else echo "ℹ️  iPhone usage widget needs attention (Sentinel is not affected). Run: sentinel-usage check --repair"; grep '❌' <<<"$out" | sed 's/^/     /'; fi
+fi
 [[ $bad == 0 ]] && echo "All checks passed." || echo "Something needs attention. Send me this screen. To go back: sentinel-rollback"
 exit $bad
