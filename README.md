@@ -22,6 +22,14 @@ server in `/etc/bizdocs-sentinel/sentinel.env` (root-only, mode 600).
 | 8 | Dashboard | |
 | 9 | End-to-end scenarios, pilot | |
 
+## Everyday buttons (v0.8.1)
+
+`sentinel/menu.py`. The owner's private chat has a fixed keyboard (What needs me, Open tickets, What's happening,
+Releases, Pilot, Help, Stop, Resume), the same words can be typed, and Telegram's Menu button lists them with when to
+use each. A ticket code alone shows the ticket and what can be done next. They only lead to existing commands, work only
+for the administrator in private, and never approve anything: "What needs me?" posts the open decision cards again and
+the older copies stop working. All other commands: `/more`.
+
 ## Phase 7b: autonomous work, decisions and deployments (v0.8.0)
 
 **Sessions.** Each ticket has one investigation session and one development session in Claude Code
@@ -173,6 +181,7 @@ Then in Telegram:
 | Set a key or setting | `sentinel-secret NAME` (e.g. `SARVAM_API_KEY`) |
 
 Telegram admin commands: `/status`, `/pause`, `/resume`, `/bind`.
+(Since v0.8.1 the everyday ones are buttons, see below.)
 
 ## Design decisions (v1)
 

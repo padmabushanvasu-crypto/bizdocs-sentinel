@@ -31,6 +31,7 @@ class FakeAPI:
         self.offline = False
         self.next_id = 900
         self.keyboards, self.edits, self.answers = [], [], []
+        self.menus, self.commands = [], []
 
     def get_me(self):
         if self.offline:
@@ -48,7 +49,9 @@ class FakeAPI:
             raise NetworkError("sendMessage: URLError")
         self.next_id += 1
         self.sent.append((chat_id, text))
-        if reply_markup:
+        if reply_markup and "keyboard" in reply_markup:
+            self.menus.append((chat_id, text, reply_markup["keyboard"]))
+        elif reply_markup:
             self.keyboards.append((chat_id, self.next_id, text, reply_markup.get("inline_keyboard", [])))
         return {"message_id": self.next_id}
 
@@ -57,6 +60,11 @@ class FakeAPI:
 
     def answer_callback(self, callback_id, text="", alert=False):
         self.answers.append((callback_id, text, alert))
+
+    def set_commands(self, commands, scope):
+        if self.offline:
+            raise NetworkError("setMyCommands: URLError")
+        self.commands.append((commands, scope))
 
     def leave_chat(self, chat_id):
         self.left.append(chat_id)

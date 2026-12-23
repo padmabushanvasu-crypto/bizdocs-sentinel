@@ -409,7 +409,7 @@ class Flow(g6.Phase6GitHub):
     def test_unrelated_owner_message_triggers_nothing(self):
         self.business_rule()
         self.owner("hello")
-        self.assertIn("Admin commands", self.private())
+        self.assertIn("What needs me?", self.private())
         self.assertEqual(self.store.count("prompts", "status='open'"), 1)
 
     def test_defer_comes_back_next_day(self):

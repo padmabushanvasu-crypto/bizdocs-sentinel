@@ -326,7 +326,7 @@ class Phase6(unittest.TestCase):
         self.assertIn("F1 change", self.admin()[-1])
         self.say("/status")
         st = self.admin()[-1]
-        self.assertIn("v0.8.0", st)
+        self.assertIn("v0.8.1", st)
         self.assertIn("1 fix ready", st)
         self.assertIn("Fixes: none running, 0 queued", st)
         self.assertIn("fixes on /fix", st)

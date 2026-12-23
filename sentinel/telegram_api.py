@@ -121,6 +121,9 @@ class TelegramAPI:
     def answer_callback(self, callback_id: str, text: str = "", alert: bool = False) -> None:
         self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text, "show_alert": alert})
 
+    def set_commands(self, commands: list[dict], scope: dict) -> None:
+        self.call("setMyCommands", {"commands": commands, "scope": scope})
+
     def leave_chat(self, chat_id: int) -> None:
         self.call("leaveChat", {"chat_id": chat_id})
 

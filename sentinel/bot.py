@@ -28,6 +28,7 @@ from .stt import SarvamClient, Transcriber
 from . import pilot, usage
 from .triage import Triage
 from .buttons import Buttons
+from . import menu
 from .deployer import Deployer
 from .threads import assign_thread, close_quiet_threads
 from .telegram_api import NetworkError, TelegramAPI, TelegramError
@@ -49,7 +50,8 @@ AI_NOTICE = (
 
 ADMIN_HELP = (
     "Admin commands:\n"
-    "/status – health and counters\n"
+    "/needs · /now · /help – the everyday ones, also on the buttons\n"
+    "/status – all technical details and counters\n"
     "/stop – emergency stop: end Claude now, nothing merges or goes live\n"
     "/auto on|off – prepare low-risk fixes without asking (never puts them live)\n"
     "/pilot – the live pilot: what is proven, what is missing · /pilot finish\n"
@@ -102,6 +104,7 @@ class Sentinel:
         self.started_at = clock()
         self._offline_since: float | None = None
         self._abort = False
+        self._menu_due = False
         self.downloader = att.Downloader(store, api, cfg.data_dir, cfg.bot_token,
                                          cfg.storage_cap_mb, clock=clock)
         prices = dict(usage.PRICES)
@@ -176,6 +179,19 @@ class Sentinel:
         self.bot_username = me.get("username")
         log.info("Connected to Telegram as @%s (id %s)", self.bot_username, self.bot_id)
         self.store.audit("startup", detail={"version": VERSION, "bot": self.bot_username})
+        if self.admin_id:
+            self._install_menu()
+            if self.store.get("menu_shown") != "1":   # once, after the update that brought the buttons
+                with self.store.tx() as conn:
+                    self.store.set("menu_shown", "1", conn)
+                    self.store.enqueue(conn, "send", chat_id=self.admin_id, keys=True,
+                                       text="🆕 You now have buttons for everyday things.\n\n" + menu.HELP)
+
+    def _install_menu(self) -> None:
+        try:
+            menu.install(self.api, self.admin_id)
+        except (NetworkError, TelegramError) as e:   # only a convenience: never keeps Sentinel from working
+            log.warning("could not set the command menu: %s", e)
 
     # ------------------------------------------------------------------ polling
     def poll_once(self) -> int:
@@ -278,12 +294,16 @@ class Sentinel:
             self._claim(conn, msg, user, args)
             return
         if uid is not None and uid == self.admin_id:
-            if cmd in ("status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
+            if not cmd:
+                note_open = conn.execute("SELECT 1 FROM prompts WHERE kind='note' AND status='open'").fetchone() is not None
+                cmd, args = menu.command_for(msg.get("text"), bool(msg.get("reply_to_message")), note_open)
+            if cmd in ("needs", "now", "more",
+                       "status", "pause", "resume", "help", "start", "voice", "tickets", "ticket", "retry",
                        "report", "investigate", "usage", "fix", "fixes", "diff", "done", "close",
                        "stop", "auto", "deploys", "pilot", "drill"):
                 self._admin_command(conn, msg["chat"]["id"], cmd, args)
             elif cmd or not self.buttons.owner_message(conn, msg):
-                self.store.enqueue(conn, "send", chat_id=uid, text=ADMIN_HELP)
+                self.store.enqueue(conn, "send", chat_id=uid, text=menu.HELP, keys=True)
             return
         # Anyone else: say nothing useful, store nothing they sent.
         self.store.audit("private_message_ignored", uid, msg["chat"]["id"], None, conn)
@@ -310,7 +330,9 @@ class Sentinel:
             self.store.audit("admin_claimed", uid, chat_id, {"username": user.get("username")}, conn)
             self.store.enqueue(conn, "send", chat_id=chat_id,
                                text="✅ You are now the BizDocs Sentinel administrator.\n\n"
-                                    "Next: open the support group and send /bind there.\n\n" + ADMIN_HELP)
+                                    "Next: open the support group and send /bind there.\n\n" + menu.HELP, keys=True)
+            self.store.set("menu_shown", "1", conn)
+            self._menu_due = True   # set after this update is saved
         else:
             self.store.set("claim_failures", failures + 1, conn)
             self.store.audit("claim_failed", uid, chat_id, {"attempt": failures + 1}, conn)
@@ -381,6 +403,12 @@ class Sentinel:
             text = "▶️ Resumed."
         elif cmd == "status":
             text = self.status_text()
+        elif cmd == "needs" and chat_id == self.admin_id:
+            return menu.needs(self, conn)
+        elif cmd == "now" and chat_id == self.admin_id:
+            text = menu.now(self)
+        elif cmd == "more" and chat_id == self.admin_id:
+            text = ADMIN_HELP
         elif cmd == "usage" and chat_id == self.admin_id:
             text = usage.summary_text(usage.summary(self.store.conn, self.clock(), self.cfg.timezone))
         elif cmd == "voice" and chat_id == self.admin_id:
@@ -413,8 +441,8 @@ class Sentinel:
                 self.store.enqueue(conn, "send", chat_id=chat_id, text=extra)
             text = parts[-1]
         else:
-            text = ADMIN_HELP
-        self.store.enqueue(conn, "send", chat_id=chat_id, text=text)
+            text = menu.HELP if chat_id == self.admin_id else ADMIN_HELP
+        self.store.enqueue(conn, "send", chat_id=chat_id, text=text, keys=chat_id == self.admin_id)
 
     def _save_owner_message(self, conn, msg, thread_id: int) -> int | None:
         """The owner's private words about a ticket, kept with that ticket."""
@@ -462,6 +490,9 @@ class Sentinel:
 
     # ------------------------------------------------------------------ housekeeping
     def housekeeping(self) -> None:
+        if self._menu_due:
+            self._menu_due = False
+            self._install_menu()
         if self._abort:
             self._abort = False
             self.investigator.abort()
@@ -498,9 +529,11 @@ class Sentinel:
                     if p.get("prompt_id") and markup is None:  # answered or replaced before it was sent
                         self.store.outbox_result(item["id"], True)
                         continue
+                    if markup is None and p.get("keys") and p["chat_id"] == self.admin_id:
+                        markup = menu.KEYBOARD
                     extra = {"reply_markup": markup} if markup else {}
                     sent = self.api.send_message(p["chat_id"], p["text"], p.get("reply_to"), **extra)
-                    if markup and isinstance(sent, dict):
+                    if markup and p.get("prompt_id") and isinstance(sent, dict):
                         self.buttons.sent(p["prompt_id"], sent["message_id"])
                     if p.get("thread_id") and isinstance(sent, dict) and sent.get("message_id"):
                         self.store.conn.execute(
@@ -603,7 +636,9 @@ class Sentinel:
         icon = {"triaged": "📝", "needs_info": "❓", "awaiting_owner": "⚖️", "investigated": "🔎", "fix_ready": "🛠",
                 "awaiting_verification": "🚀", "reopened": "🔁"}
         return "\n".join(f"{icon.get(r['status'], '•')} {r['code']} {r['priority']} {r['title']}"
-                         + (f" (×{r['report_count']})" if r["report_count"] > 1 else "") for r in rows)
+                         + (f" (×{r['report_count']})" if r["report_count"] > 1 else "") for r in rows) \
+            + (f"\n\n📝 new · ❓ waiting for the team · ⚖️ your decision · 🔎 investigated · 🛠 fix ready · 🚀 being "
+               f"checked · 🔁 reopened\nSend a code, such as {rows[0]['code']}, to see it.")
 
     def ticket_detail(self, code: str) -> str:
         t = self.store.conn.execute("SELECT * FROM tickets WHERE code=?", (code.strip().upper(),)).fetchone()
@@ -613,7 +648,7 @@ class Sentinel:
         return (f"{t['code']} · {t['status'].replace('_', ' ')} · {t['priority']}/{t['severity']}\n{t['title']}\n"
                 f"Area: {t['affected_area'] or '—'} · Docs: {refs}\nReporter: {t['reporter_name'] or '?'} · "
                 f"reports: {t['report_count']}\n\n{(t['summary_en'] or '')[:1500]}"
-                + (f"\n\nAsked: {t['clarification_question']}" if t["status"] == "needs_info" else ""))
+                + (f"\n\nAsked: {t['clarification_question']}" if t["status"] == "needs_info" else "") + menu.next_steps(t))
 
     def retry_thread(self, conn, arg: str) -> str:
         try:
