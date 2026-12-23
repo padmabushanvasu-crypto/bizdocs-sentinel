@@ -41,17 +41,17 @@ const C = {
 // ---------- settings ----------
 function getSetting(k) { return Keychain.contains(k) ? Keychain.get(k) : null }
 
-async function askSettings() {
+async function askSettings(title) {
   const a = new Alert()
-  a.title = "Biz Usage setup"
+  a.title = title || "Biz Usage setup"
   a.message = "Endpoint URL (ends in /v1/usage) and the access token from:\nsentinel-usage token"
   a.addTextField("https://…/v1/usage", getSetting(KEY_URL) || "")
   a.addSecureTextField("access token", "")
   a.addAction("Save")
   a.addCancelAction("Cancel")
   if (await a.presentAlert() === -1) return false
-  const url = a.textFieldValue(0).trim()
-  const token = a.textFieldValue(1).trim()
+  const url = a.textFieldValue(0).replace(/^\s*URL:/i, "").trim()
+  const token = a.textFieldValue(1).replace(/^\s*TOKEN:/i, "").trim()
   if (!/^https:\/\/[^\s]+\/v1\/usage$/.test(url)) { await info("The URL must start with https:// and end with /v1/usage."); return false }
   if (token.length < 32 && !getSetting(KEY_TOKEN)) { await info("That token looks too short."); return false }
   Keychain.set(KEY_URL, url)
@@ -238,7 +238,7 @@ function buildWidget(res, family) {
   if (res.state === "setup") return messageWidget("Setup needed", "Open Scriptable and run Biz Usage once to enter the URL and token.")
   if (res.state === "error")
     return messageWidget(res.authError ? "Token rejected" : "Can't reach server",
-      res.authError ? "Run the script in Scriptable to enter the new token." : res.reason + ". Will retry automatically.")
+      res.authError ? "Run the script in Scriptable to enter the new token." : res.reason.replace(/([^?.])$/, "$1.") + " Will retry automatically.")
 
   const d = res.data, p = d.providers[PROVIDER], c = p.credit || {}, cur = p.currency
   const dim = res.state !== "live"
@@ -342,7 +342,9 @@ async function showDetails(res) {
 
 // ---------- main ----------
 if (config.runsInApp && (!getSetting(KEY_URL) || !getSetting(KEY_TOKEN))) await askSettings()
-const res = await load()
+let res = await load()
+// A rejected token is asked for again at once, until it works or Cancel is tapped.
+while (config.runsInApp && res.authError && await askSettings("Token rejected: enter the new one")) res = await load()
 if (config.runsInWidget) {
   Script.setWidget(buildWidget(res, config.widgetFamily || "medium"))
 } else {
