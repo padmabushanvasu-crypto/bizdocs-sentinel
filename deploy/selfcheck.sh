@@ -37,6 +37,25 @@ PY
 )
 [[ $out == RESUMED ]]; say $? "Claude answers from its own user and continues a saved session${out:+ ($out)}"
 
+# The step that hands a working copy to Claude, under the same limits as the service (RestrictSUIDSGID refuses chmod there).
+out=$(systemd-run --quiet --wait --pipe --collect -p User=sentinel -p Group=sentinel -p SupplementaryGroups=sentinel-work \
+  -p UMask=0027 -p NoNewPrivileges=true -p RestrictSUIDSGID=true --setenv=PYTHONPATH=$APP --setenv=WORK=$WORK \
+  /usr/bin/python3 -c '
+import os, shutil, subprocess, sys
+from pathlib import Path
+from sentinel.fixer import SHARE_SCRIPT
+top = Path(os.environ["WORK"]) / "selfcheck-share"
+shutil.rmtree(top, ignore_errors=True)
+(top / "tree/src").mkdir(parents=True); (top / "tree/src/a").write_text("x")
+try:
+    subprocess.run([sys.executable, "-I", "-c", SHARE_SCRIPT, str(top / "tree")], check=True, umask=0o007)
+    ok = all((top / p).stat().st_mode & 0o060 == 0o060 for p in ("tree", "tree/src", "tree/src/a"))
+    print("SHARED" if ok and (top / "tree/src").stat().st_mode & 0o2000 else "NOT SHARED")
+finally:
+    shutil.rmtree(top, ignore_errors=True)
+' 2>&1 </dev/null | tail -1)
+[[ $out == SHARED ]]; say $? "A fix's working copy can be handed to Claude${out:+ ($out)}"
+
 ( set -a; . $ETC/sentinel.env; set +a
   code=$(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN:-none}" | curl -s -o /dev/null -w '%{http_code}' --max-time 20 -K - https://api.github.com/repos/padmabushanvasu-crypto/bizdocs-V2)
   [[ $code == 200 ]] ); say $? "GitHub accepts the branch account"

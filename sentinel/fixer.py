@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -118,6 +119,34 @@ AGAIN_INSTRUCTION = ("Fix the BizDocs support ticket on standard input. You were
 RETRY_INSTRUCTION = ("Your previous change for this BizDocs ticket failed Sentinel's checks. The details are on "
                      "standard input. Correct your change (do not weaken tests), then answer only with the "
                      "required JSON.")
+
+
+# Runs as its own process because it needs its own umask. The service has RestrictSUIDSGID=true, so chmod on a
+# folder that carries the set-group-ID bit is refused, even when the bit stays as it is; and clearing the bit
+# would give Claude's new files a group Sentinel cannot read. A folder made by mkdir gets the bit from its
+# parent without asking, so each folder is replaced by a fresh group-writable one with the same contents.
+SHARE_SCRIPT = """
+import os, stat, sys
+def share(d):
+    with os.scandir(d) as it:
+        entries = list(it)
+    for e in entries:
+        if e.is_symlink():
+            continue
+        if e.is_dir(follow_symlinks=False):
+            share(e.path)
+        else:
+            mode = stat.S_IMODE(e.stat(follow_symlinks=False).st_mode)
+            os.chmod(e.path, mode | 0o060 | (0o010 if mode & 0o100 else 0))
+    if os.stat(d).st_mode & 0o070 != 0o070:
+        new = d + ".sentinel-share"
+        os.mkdir(new, 0o770)
+        for name in os.listdir(d):
+            os.rename(os.path.join(d, name), os.path.join(new, name))
+        os.rmdir(d)
+        os.rename(new, d)
+share(sys.argv[1])
+"""
 
 
 def mem_total_mb() -> int:
@@ -249,7 +278,10 @@ class FixJob:
     def _share(self) -> None:
         """Let the isolated Claude user edit the working copy (and only that)."""
         if self.cfg.work_dir:
-            subprocess.run(["chmod", "-R", "g+rwX", str(self.tree)], check=True, capture_output=True, timeout=120)
+            p = subprocess.run([sys.executable, "-I", "-c", SHARE_SCRIPT, str(self.tree)], capture_output=True,
+                               text=True, timeout=300, umask=0o007)
+            if p.returncode != 0:
+                raise RuntimeError("could not share the working copy with Claude: " + p.stderr.strip()[-300:])
 
     def _check_env(self) -> dict:
         """Environment for npm and the checks: no Sentinel keys at all."""

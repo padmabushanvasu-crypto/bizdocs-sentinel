@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -90,6 +91,9 @@ class Rules(unittest.TestCase):
         self.assertNotEqual(gate.check(ok, self.cwd + "/link"), "")
 
 
+LOCK: list[str] = []   # both services run with RestrictSUIDSGID=true
+
+
 @unittest.skipUnless(os.geteuid() == 0 and shutil.which("setpriv") and shutil.which("useradd"), "needs root")
 class RealUsers(unittest.TestCase):
     @classmethod
@@ -117,6 +121,9 @@ class RealUsers(unittest.TestCase):
         subprocess.run(["chown", "-R", "sentinel:sentinel", str(cls.data)], check=True)
         subprocess.run(["chmod", "750", str(cls.data)], check=True)
         subprocess.run(["chown", "-R", "root:root", str(etc)], check=True)
+        shutil.copy(ROOT / "tests/suid_lock.py", t / "suid_lock.py")
+        os.chmod(t / "suid_lock.py", 0o644)
+        LOCK[:] = [sys.executable, "-I", str(t / "suid_lock.py")] if platform.machine() == "x86_64" else []
         spy = t / "spy"
         spy.write_text(SPY)
         spy.chmod(0o755)
@@ -134,7 +141,7 @@ class RealUsers(unittest.TestCase):
                 except OSError:
                     return
                 subprocess.Popen(["setpriv", "--reuid=sentinel-claude", "--regid=sentinel-claude", "--init-groups", "--no-new-privs",
-                                  "sh", "-c", f"umask 0007; exec {sys.executable} -I {cls.app}/sentinel/claude_gate.py"], stdin=c, stdout=c,
+                                  *LOCK, "sh", "-c", f"umask 0007; exec {sys.executable} -I {cls.app}/sentinel/claude_gate.py"], stdin=c, stdout=c,
                                  stderr=subprocess.DEVNULL, cwd="/", env={
                                      "PATH": os.environ["PATH"], "HOME": str(cls.home), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-1",
                                      "SENTINEL_WORK_DIR": str(cls.work), "CLAUDE_REAL_BIN": str(spy)})
@@ -148,7 +155,7 @@ class RealUsers(unittest.TestCase):
 
     def as_sentinel(self, code: str, **env) -> subprocess.CompletedProcess:
         """Python code run as the real `sentinel` user, as the service would."""
-        return subprocess.run(["setpriv", "--reuid=sentinel", "--regid=sentinel", "--init-groups", "sh", "-c",
+        return subprocess.run(["setpriv", "--reuid=sentinel", "--regid=sentinel", "--init-groups", *LOCK, "sh", "-c",
                                f"umask 0027; exec {sys.executable} -W ignore -"], input=code, text=True, capture_output=True, cwd="/", env={
                                    "PATH": os.environ["PATH"], "PYTHONPATH": str(self.app), "HOME": str(self.data), "SENTINEL_CLAUDE_ISOLATED": "1",
                                    "SENTINEL_CLAUDE_SOCKET": self.sock, "TELEGRAM_BOT_TOKEN": "1:x", "GITHUB_TOKEN": "g", **env}, timeout=90)
@@ -194,10 +201,10 @@ print(json.dumps([os.getuid(), out, [f["path"] for f in files_], problems, (work
 
     def test_stopping_sentinel_stops_claude(self):
         r = self.as_sentinel(f'''
-import threading, time
+import os, threading, time
 from pathlib import Path
 from sentinel.claude_runner import ClaudeRunner, ClaudeError
-d = Path({str(self.work)!r}) / "stop"; d.mkdir(); d.chmod(0o2770)
+d = Path({str(self.work)!r}) / "stop"; os.umask(0o007); d.mkdir()
 r = ClaudeRunner({str(Path(self.tmp) / "sentinel-claude")!r})
 def kill():
     while not (d / "started").exists() or not (d / "started").read_text(): time.sleep(.05)
